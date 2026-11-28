@@ -11,6 +11,10 @@ from fareharbor_import import manifest_start
 
 
 TICKET_CLOCK = re.compile(r"(?<![\dx×])(?:(\d{1,2})\s*[x×]\s*)?(\d{1,3})\s*(?:-\s*)?min(?:s|utes?)?\b", re.I)
+TICKET_QUANTITY = re.compile(
+    r"(?<!\S)(\d+)\s+(?=(?:\d+\s*(?:-\s*)?(?:min(?:s|utes?)?|heats?|laps?)\b|"
+    r"(?:adults?|juniors?|double|combo)\b))", re.I)
+TICKET_CATEGORY = re.compile(r"\b(adults?|juniors?|double)\b", re.I)
 
 
 def booked_ticket_clocks(tickets):
@@ -22,6 +26,25 @@ def booked_ticket_clocks(tickets):
 def booked_heat_count(tickets):
     heats = {int(count) for text in tickets for count in re.findall(r"\b(\d{1,3})\s*heats?\b", text, re.I)}
     return next(iter(heats)) if len(heats) == 1 and 0 not in heats else None
+
+
+def booked_racer_counts(ticket_rows):
+    counts = {"adult": 0, "junior": 0, "double": 0}
+    total = unclassified = 0
+    for tickets in ticket_rows:
+        matches = list(TICKET_QUANTITY.finditer(tickets))
+        if not matches or tickets[:matches[0].start()].strip():
+            return None
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(tickets)
+            quantity = int(match[1])
+            category = TICKET_CATEGORY.search(tickets, match.end(), end)
+            total += quantity
+            if category:
+                counts[category[1].lower().removesuffix("s")] += quantity
+            else:
+                unclassified += quantity
+    return (counts["adult"], counts["junior"], total, unclassified) if total else None
 
 
 def initialize(db):

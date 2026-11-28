@@ -7,13 +7,14 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-from textwrap import shorten
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
 
 from customer_bookings import OPENING_TIME, decide_booking
-from fareharbor_browser_import import booked_heat_count, booked_ticket_clocks, initialize as initialize_fareharbor_browser
+from fareharbor_browser_import import (
+    booked_heat_count, booked_racer_counts, booked_ticket_clocks, initialize as initialize_fareharbor_browser,
+)
 from fareharbor_import import manifest_sessions, read_manifest
 from race_control import DEFAULT_GRAND_PRIX_SETS, DEFAULT_LAP_TARGET, PREPARATION_MINUTES, RACE_FORMATS, grand_prix_plan, lap_set_plan
 from driver_profile_dialog import choose_profiles
@@ -108,7 +109,7 @@ class RacePlanner(ttk.Frame):
         self.result_cards = []
         self.booking_cards = {}
         self.live_booking = (None, "")
-        self.sidebar_minute = None
+        self.sidebar_today = None
         self.completed_sessions = completed_sessions if completed_sessions is not None else {}
         for session in archived_sessions:
             self.archive_by_day.setdefault(session["end_time"].date(), []).append(session)
@@ -581,12 +582,6 @@ class RacePlanner(ttk.Frame):
             str(session["session_id"]),
         ))
 
-    @staticmethod
-    def tile_list(values, limit, separator=", "):
-        entries = list(dict.fromkeys(text.strip() for text in values if text and text.strip()))
-        remaining = len(entries) - limit
-        return separator.join(entries[:limit]) + (f" +{remaining} more" if remaining > 0 else "")
-
     def result_history(self):
         return {report.get("archive_id") or report["result_id"]: report
                 for report in (*self.completed_sessions.values(),
@@ -634,28 +629,27 @@ class RacePlanner(ttk.Frame):
     def booking_tile_label(self, booking, slot, label, parties, linked_results, other_runs=()):
         lines = [f"Scheduled {label}", booking["race_name"]]
         sets = json.loads(booking["grand_prix_sets"])
-        tickets = [shorten(party[4], width=110, placeholder="…") for party in parties if party[4]]
+        tickets = [party[4] for party in parties]
         if sets:
             lines.append(f"{len(sets) - 1} sets + {sets[-1]}-lap final" if booking["race_format"] == "Grand Prix"
                          else f"{len(sets)} {'set' if len(sets) == 1 else 'sets'}")
         elif booking["race_laps"]:
             lines.append(f"{booking['race_laps']} laps")
-        elif not tickets and booking["race_minutes"] and booking["category"] != "FareHarbor":
+        elif clocks := booked_ticket_clocks(tickets):
+            durations = " / ".join(f"{runs} × {minutes} min" if runs > 1 else f"{minutes} min" for runs, minutes in clocks)
+            lines[0] += f" · {durations}"
+        elif booking["race_minutes"] and booking["category"] != "FareHarbor":
             lines.append(f"{booking['race_minutes']} min")
-        if tickets:
-            lines.append(" / ".join(tickets[:2]) + (f" +{len(tickets) - 2} more" if len(tickets) > 2 else ""))
-
-        contacts = self.tile_list((party[2] for party in parties), 2)
-        drivers = self.tile_list((name for roster in (booking["drivers"], *(party[3] for party in parties))
-                                  for name in roster.split(",") if name.strip()), 3)
-        if contacts:
-            lines.append(f"Booked by {contacts}")
-        if drivers:
-            lines.append(f"Drivers {drivers}")
-        if len(parties) == 1:
-            lines.append(f"FareHarbor #{parties[0][1]}")
-        elif parties:
-            lines.append(f"{len(parties)} FareHarbor bookings")
+        for party in parties[:2]:
+            number = party[5] or f"#{party[1]}"
+            lines.append(" · ".join(part for part in (party[2], number) if part))
+        if len(parties) > 2:
+            lines.append(f"+{len(parties) - 2} more bookings")
+        if counts := booked_racer_counts(tickets):
+            adults, juniors, total, unclassified = counts
+            adult_text = f"{adults}+" if adults and unclassified else "—" if unclassified else str(adults)
+            junior_text = f"{juniors}+" if juniors and unclassified else "—" if unclassified else str(juniors)
+            lines.extend((f"Adults {adult_text} · Juniors {junior_text}", f"Total booked {total}"))
 
         if linked_results:
             lines.append("Completed")
@@ -722,12 +716,21 @@ class RacePlanner(ttk.Frame):
                            activebackground="#36546b", activeforeground="white")
 
     def refresh_sidebar_clock(self, now):
-        minute = now.replace(second=0, microsecond=0)
-        previous = self.sidebar_minute
-        if previous != minute:
-            self.sidebar_minute = minute
-            if self.day in (minute.date(), previous.date() if previous else None):
+        today = now.date()
+        previous = self.sidebar_today
+        if previous != today:
+            self.sidebar_today = today
+            if self.day in (today, previous):
                 self.render_slots(synchronize=False)
+
+    @staticmethod
+    def booking_complete(parties, results, linked_ids):
+        if not results:
+            return False
+        ids = {party[1] for party in parties}
+        result_ids = {booking_id for report in results if report for booking_id in report.get("booking_ids", ())}
+        confirmed_ids = result_ids | linked_ids
+        return not confirmed_ids or ids <= confirmed_ids
 
     def render_slots(self, synchronize=True):
         if synchronize and self.peer is not None:
@@ -747,23 +750,28 @@ class RacePlanner(ttk.Frame):
             return
         day = self.day.isoformat()
         bookings = self.connection.execute("SELECT * FROM race_bookings WHERE race_date=? ORDER BY slot_start", (day,)).fetchall()
-        if self.sessions_only:
-            now = self.sidebar_minute or datetime.now().replace(second=0, microsecond=0)
-            bookings = [booking for booking in bookings
-                        if (scheduled := f"{day} {booking['slot_start']}") == self.live_booking[0]
-                        or datetime.fromisoformat(scheduled) >= now]
         parties = defaultdict(list)
         for party in self.connection.execute("""
-                SELECT slot_start, booking_id, contact, drivers, tickets
+                SELECT slot_start, booking_id, contact, drivers, tickets, phone
                 FROM fareharbor_booking_ids WHERE race_date=? ORDER BY booking_id""", (day,)):
             parties[party[0]].append(party)
         history = self.result_history()
         linked = defaultdict(list)
-        for slot_start, result_id in self.connection.execute("""
-                SELECT slot_start, result_id FROM booking_results WHERE race_date=? ORDER BY slot_start, result_id""", (day,)):
+        linked_ids = defaultdict(set)
+        for slot_start, result_id, booking_id in self.connection.execute("""
+                SELECT slot_start, result_id, fareharbor_id FROM booking_results
+                WHERE race_date=? ORDER BY slot_start, result_id""", (day,)):
             linked[slot_start].append(history.get(result_id))
+            if booking_id:
+                linked_ids[slot_start].add(booking_id)
+        if self.sessions_only:
+            today = self.sidebar_today or date.today()
+            bookings = [booking for booking in bookings
+                        if f"{day} {booking['slot_start']}" == self.live_booking[0] or (
+                            self.day >= today and not self.booking_complete(
+                                parties[booking["slot_start"]], linked[booking["slot_start"]], linked_ids[booking["slot_start"]]))]
         if not bookings:
-            title = "No upcoming bookings" if self.sessions_only else "No bookings for this date"
+            title = "No pending bookings" if self.sessions_only else "No bookings for this date"
             ttk.Label(self.cards, text=title, padding=10).grid(row=0, column=0, columnspan=2, sticky="w")
         for booking in bookings:
             slot = datetime.combine(self.day, time.fromisoformat(booking["slot_start"]))
