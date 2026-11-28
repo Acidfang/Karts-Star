@@ -16,8 +16,18 @@ if ($LogFile) { $null = Start-Transcript -LiteralPath $LogFile -Force }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -Namespace IndoorRaceway -Name BrowserZOrder -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct Bounds { public int Left, Top, Right, Bottom; }
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
 public static extern bool SetWindowPos(System.IntPtr window, System.IntPtr order, int x, int y, int width, int height, uint flags);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool GetWindowRect(System.IntPtr window, out Bounds bounds);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern int GetSystemMetrics(int index);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr GetForegroundWindow();
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetForegroundWindow(System.IntPtr window);
 '@
 $A = [System.Windows.Automation.AutomationElement]
 $S = [System.Windows.Automation.TreeScope]
@@ -51,7 +61,7 @@ function Wait-Document($window) {
 function Use-Button($container, [string]$name) {
     $button = Find-ByName $container $C::Button $name
     if (!$button) { throw "FareHarbor control '$name' is unavailable." }
-    $button.GetCurrentPattern($Invoke).Invoke()
+    Invoke-Background { $button.GetCurrentPattern($Invoke).Invoke() }
 }
 
 function Get-DashboardWindow {
@@ -71,6 +81,36 @@ function Send-DashboardBehind($window) {
     # HWND_BOTTOM, keeping the same position, size, focus and owner order.
     if (![IndoorRaceway.BrowserZOrder]::SetWindowPos([IntPtr]$window.Current.NativeWindowHandle, [IntPtr]1, 0, 0, 0, 0, 0x213)) {
         throw 'Windows could not send the dedicated FareHarbor window behind the other windows.'
+    }
+}
+
+function Move-Dashboard($window, [int]$x, [int]$y) {
+    # HWND_BOTTOM, preserve dimensions and avoid activating Chrome.
+    if (![IndoorRaceway.BrowserZOrder]::SetWindowPos([IntPtr]$window.Current.NativeWindowHandle, [IntPtr]1, $x, $y, 0, 0, 0x211)) {
+        throw 'Windows could not move the dedicated FareHarbor window.'
+    }
+}
+
+function Invoke-Background([scriptblock]$action) {
+    $foreground = [IndoorRaceway.BrowserZOrder]::GetForegroundWindow()
+    try {
+        & $action
+    } finally {
+        if ($window -and $parkedX -ne $null) {
+            $handle = [IntPtr]$window.Current.NativeWindowHandle
+            Move-Dashboard $window $parkedX $original.Top
+            if ($foreground -ne [IntPtr]::Zero -and $foreground -ne $handle) {
+                # Chrome may activate after its accessibility call has already returned.
+                $until = [DateTime]::UtcNow.AddMilliseconds(400)
+                do {
+                    if ([IndoorRaceway.BrowserZOrder]::GetForegroundWindow() -eq $handle) {
+                        $null = [IndoorRaceway.BrowserZOrder]::SetForegroundWindow($foreground)
+                        Move-Dashboard $window $parkedX $original.Top
+                    }
+                    Start-Sleep -Milliseconds 25
+                } while ([DateTime]::UtcNow -lt $until)
+            }
+        }
     }
 }
 
@@ -197,6 +237,8 @@ function Move-ManifestDate($window, [datetime]$destination) {
 $mutex = [Threading.Mutex]::new($false, 'Local\IndoorRacewayFareHarborBrowserSync')
 $locked = $false
 $window = $null
+$parkedX = $null
+$original = New-Object IndoorRaceway.BrowserZOrder+Bounds
 $visited = $today
 try {
     $locked = $mutex.WaitOne(0)
@@ -213,13 +255,18 @@ try {
     $windows = @(Get-DashboardWindow)
     if ($windows.Count -ne 1) { throw 'Leave one separate Chrome window with only the signed-in Indoor Raceway Manifest open.' }
     $window = $windows[0]
-    Send-DashboardBehind $window
+    if (![IndoorRaceway.BrowserZOrder]::GetWindowRect([IntPtr]$window.Current.NativeWindowHandle, [ref]$original)) {
+        throw 'Windows could not read the dedicated FareHarbor window position.'
+    }
+    # Keep a sliver on the desktop so Chrome still exposes its accessibility tree.
+    $parkedX = [IndoorRaceway.BrowserZOrder]::GetSystemMetrics(76) + [IndoorRaceway.BrowserZOrder]::GetSystemMetrics(78) - 2
+    Move-Dashboard $window $parkedX $original.Top
     if (!(Get-ManifestDate $window)) {
         $doc = Wait-Document $window
         $manifest = Find-ByName $doc $C::Hyperlink ' Manifest'
         if (!$manifest) { $manifest = Find-ByName $doc $C::Hyperlink 'Manifest' }
         if (!$manifest) { throw 'The signed-in Manifest link is unavailable.' }
-        $manifest.GetCurrentPattern($Invoke).Invoke()
+        Invoke-Background { $manifest.GetCurrentPattern($Invoke).Invoke() }
     }
     $doc = Move-ManifestDate $window $first
     $visited = $first
@@ -239,7 +286,7 @@ try {
                 if ($details) {
                     $toggle = $details.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
                     if ($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::Off) {
-                        $toggle.Toggle()
+                        Invoke-Background { $toggle.Toggle() }
                         Start-Sleep -Milliseconds 650
                         $doc = Wait-Manifest $window $visited
                     }
@@ -280,7 +327,10 @@ try {
         } catch { }
     }
     if ($window) {
-        try { Send-DashboardBehind $window }
+        try {
+            if ($parkedX -ne $null) { Move-Dashboard $window $original.Left $original.Top }
+            else { Send-DashboardBehind $window }
+        }
         catch { Write-Warning $_.Exception.Message }
     }
     if ($locked) { $mutex.ReleaseMutex() }
