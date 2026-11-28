@@ -12,7 +12,7 @@ from socketserver import BaseRequestHandler, ThreadingTCPServer
 import sqlite3
 from time import monotonic
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from race_control import RACE_FORMATS, grand_prix_plan, lap_set_plan
 from race_planner import grand_prix_preset_labels
@@ -96,6 +96,8 @@ class WindowsHelper:
         self.command_pending = False
         self.captured = self.next_poll = 0.0
         self.timers = {}
+        self.drop_groups, self.live_karts = {}, {}
+        self.drag_source = None
         self.duration_targets = {}
         root.title("Indoor Raceway · Track Helper")
         root.geometry("840x620")
@@ -144,7 +146,10 @@ class WindowsHelper:
             self.tree.heading(name, text=name)
             self.tree.column(name, width=width, anchor="w" if name == "Status" else "center")
         self.tree.tag_configure("set-complete", foreground="#17665e")
-        self.tree.bind("<ButtonRelease-1>", self.edit_row_time)
+        self.tree.bind("<ButtonPress-1>", self.start_live_drag)
+        self.tree.bind("<B1-Motion>", self.preview_live_drag)
+        self.tree.bind("<ButtonRelease-1>", self.drop_live_drag)
+        self.tree.bind("<Button-3>", self.live_row_options)
         self.tree.pack(fill="both", expand=True, pady=(5, 0))
         self.connect_local()
         self.refresh()
@@ -234,6 +239,88 @@ class WindowsHelper:
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         change(0)
         dialog.grab_set()
+
+    def start_live_drag(self, event):
+        row = self.tree.identify_row(event.y)
+        self.drag_source = (row, event.x, event.y) if row in self.live_karts and not self.command_pending else None
+
+    def preview_live_drag(self, event):
+        if self.drag_source:
+            self.tree.configure(cursor="hand2")
+
+    def drop_live_drag(self, event):
+        source, self.drag_source = self.drag_source, None
+        self.tree.configure(cursor="")
+        if not source or abs(source[1] - event.x) + abs(source[2] - event.y) < 8:
+            self.edit_row_time(event)
+            return
+        row = self.tree.identify_row(event.y)
+        if row == source[0] or self.command_pending:
+            return
+        key, source_group = self.live_karts[source[0]]
+        target = self.live_karts.get(row)
+        if target:
+            target_key, group = target
+            menu = tk.Menu(self.tree, tearoff=False)
+            menu.add_command(label="Add to Group", command=lambda: self.send("live-drop", key=key, group=group, target=target_key))
+            if group not in ("individual", source_group):
+                menu.add_command(label="Swap", command=lambda: self.send("live-drop", key=key, group=group, target=target_key, swap=True))
+            self.show_live_menu(menu, event)
+        elif row in self.drop_groups:
+            self.send("live-drop", key=key, group=self.drop_groups[row])
+        return "break"
+
+    def live_row_options(self, event):
+        row = self.tree.identify_row(event.y)
+        menu = tk.Menu(self.tree, tearoff=False)
+        if row in self.live_karts:
+            key, _ = self.live_karts[row]
+            label = self.tree.item(row, "text")
+            menu.add_command(label="Move to Individual Karts", command=lambda: self.send("live-drop", key=key, group="individual"))
+            menu.add_command(label="Finish Kart", command=lambda: self.send("finish-live-kart", key=key)
+                             if messagebox.askyesno("Finish Kart", f"Finish the current run for {label}?", parent=self.root) else None)
+        else:
+            group = self.drop_groups.get(row, "")
+            settings = next((item for item in (self.state or {}).get("grouping", {}).get("groups", ())
+                             if group and item.get("roster_id") == group), None)
+            if settings and settings.get("supports_rules"):
+                menu.add_command(label="Race Settings", command=lambda: self.edit_live_group_rules(settings))
+                if settings.get("can_next_set"):
+                    menu.add_command(label="Next Set", command=lambda: self.send_live_group_rules(settings, "next-group-set"))
+            if settings and settings.get("lap_plan") and not settings.get("shared_rules"):
+                menu.add_command(label="Recompute Current Set", command=lambda: self.send("recompute-live-set", group=group)
+                                 if messagebox.askyesno("Recompute Current Set", "Rebuild this set from its recorded crossings?",
+                                                        parent=self.root) else None)
+        if menu.index("end") is not None:
+            self.show_live_menu(menu, event)
+
+    def send_live_group_rules(self, settings, action, **fields):
+        self.send(action, group_id=settings["id"], expected_plan=settings.get("lap_plan", []),
+                  expected_set=settings.get("lap_set", 0), **fields)
+
+    def edit_live_group_rules(self, settings):
+        prompt = "Enter lap targets by set, separated by commas."
+        if not settings.get("shared_rules"):
+            prompt += "\nLeave blank for Time Mode."
+        plan = simpledialog.askstring("Race Settings", prompt, parent=self.root,
+                                      initialvalue=", ".join(map(str, settings.get("lap_plan", ()))))
+        if plan is None:
+            return
+        try:
+            laps = [int(value.strip()) for value in plan.split(",")] if plan.strip() else []
+            if any(not 1 <= value <= 999 for value in laps) or (settings.get("shared_rules") and not laps):
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror("Race Settings", "Enter 1 to 999 laps per set.", parent=self.root)
+            return
+        self.send_live_group_rules(settings, "edit-group-rules", lap_plan=laps)
+
+    @staticmethod
+    def show_live_menu(menu, event):
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def edit_group_karts(self, swap):
         grouping = self.state.get("grouping", {}) if self.state else {}
@@ -437,11 +524,19 @@ class WindowsHelper:
         self.root.after(100, self.refresh)
 
     def render_rows(self):
+        if self.drag_source:
+            return
         self.timers.clear()
         self.duration_targets.clear()
+        self.drop_groups.clear()
+        self.live_karts.clear()
         opened = {self.tree.item(row, "text"): self.tree.item(row, "open") for row in self.tree.get_children()}
         self.tree.delete(*self.tree.get_children())
-        for group in (self.state or {}).get("live_timing", ()):
+        groups = (self.state or {}).get("live_timing", ())
+        if groups and any("drop_group" in group for group in groups):
+            row = self.tree.insert("", "end", text="Individual Karts · Drop here")
+            self.drop_groups[row] = "individual"
+        for group in groups:
             label = group["name"]
             karts = group["karts"]
             status = group.get("set_status", "")
@@ -456,6 +551,8 @@ class WindowsHelper:
                 self.duration_targets[node] = label, group_clock
             if "timer" in group:
                 self.timers[node] = group["timer"]
+            if group.get("drop_group"):
+                self.drop_groups[node] = group["drop_group"]
             for kart in karts:
                 shared = "remaining" in group
                 left = "" if shared else kart.get("remaining") or "No timer"
@@ -471,6 +568,8 @@ class WindowsHelper:
                                        group.get("set_status", "").startswith("Set complete") else ())
                 if kart_clock:
                     self.duration_targets[row] = kart["kart"], kart_clock
+                if kart.get("key") and group.get("drop_group"):
+                    self.live_karts[row] = kart["key"], group["drop_group"]
                 if not shared and "timer" in kart:
                     self.timers[row] = kart["timer"]
 

@@ -20,6 +20,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
+import android.view.DragEvent;
+import android.view.View;
 import android.widget.Button;
 import android.widget.ArrayAdapter;
 import android.widget.AdapterView;
@@ -2116,7 +2118,11 @@ public final class MainActivity extends Activity {
         renderLiveTiming(live);
     }
 
+    private boolean draggingLiveKart;
+
     private void renderLiveTiming(JSONArray groups) {
+        if (groups == null) draggingLiveKart = false;
+        if (draggingLiveKart) return;
         String current = groups == null ? "" : groups.toString();
         if (current.equals(lastLiveTiming)) return;
         lastLiveTiming = current;
@@ -2126,6 +2132,13 @@ public final class MainActivity extends Activity {
         if (groups.length() == 0) {
             addText(liveTiming, "No karts on track.", 16, MUTED, false, 8);
             return;
+        }
+        JSONObject first = groups.optJSONObject(0);
+        if (first != null && first.has("drop_group")) {
+            TextView individuals = addText(liveTiming, "Individual Karts · Drop here", 16, AMBER, true, 8);
+            individuals.setMinHeight(dp(48));
+            individuals.setGravity(Gravity.CENTER_VERTICAL);
+            bindKartDrop(individuals, "individual", "", "");
         }
         for (int index = 0; index < groups.length(); index++) {
             JSONObject group = groups.optJSONObject(index);
@@ -2141,11 +2154,21 @@ public final class MainActivity extends Activity {
             card.addView(header, new LinearLayout.LayoutParams(-1, -2));
             TextView name = addText(header, group.optString("name"), 16, AMBER, true, 0);
             name.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+            String destination = group.optString("drop_group");
+            if (!destination.isEmpty()) bindKartDrop(name, destination, "", "");
             JSONObject raceRules = findGroupRules(group.optString("rules_id"));
             if (raceRules != null) {
                 Button rules = button("Rules", AMBER);
                 header.addView(rules, new LinearLayout.LayoutParams(-2, dp(48)));
                 rules.setOnClickListener(v -> editGroupRules(raceRules));
+                JSONArray plan = raceRules.optJSONArray("lap_plan");
+                if (!raceRules.optBoolean("shared_rules") && plan != null && plan.length() > 0 && !destination.isEmpty()) {
+                    Button recompute = button("Recompute Set", AMBER);
+                    card.addView(recompute, new LinearLayout.LayoutParams(-1, dp(48)));
+                    recompute.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Recompute Current Set?")
+                        .setPositiveButton("Recompute", (dialog, selected) -> sendFields("recompute-live-set", "group", destination))
+                        .setNegativeButton("Cancel", null).show());
+                }
             }
             if (group.has("set_time")) {
                 TextView allotted = addText(header, "Set " + group.optString("set_time"), 14, MUTED, false, 0);
@@ -2186,6 +2209,17 @@ public final class MainActivity extends Activity {
                 card.addView(line, new LinearLayout.LayoutParams(-1, -2));
                 TextView number = addText(line, kart.optString("kart"), 20, INK, true, 0);
                 number.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                String kartKey = kart.optString("key");
+                if (!destination.isEmpty() && !kartKey.isEmpty()) {
+                    bindKartDrop(line, destination, kartKey, kart.optString("kart"));
+                    number.setOnLongClickListener(view -> {
+                        if (state == null || sendingCommand) return false;
+                        String[] payload = {kartKey, destination, kart.optString("kart"), state.optString("phase_key")};
+                        draggingLiveKart = view.startDragAndDrop(null, new View.DragShadowBuilder(number), payload, 0);
+                        return draggingLiveKart;
+                    });
+                    number.setOnClickListener(view -> liveKartActions(kartKey, kart.optString("kart")));
+                }
                 if (kart.has("laps")) {
                     int laps = kart.optInt("laps");
                     int target = kart.optInt("lap_target");
@@ -2213,6 +2247,57 @@ public final class MainActivity extends Activity {
                 }
             }
         }
+    }
+
+    private void bindKartDrop(View view, String group, String target, String label) {
+        view.setOnDragListener((dropView, event) -> {
+            if (!(event.getLocalState() instanceof String[])) return false;
+            String[] payload = (String[]) event.getLocalState();
+            switch (event.getAction()) {
+                case DragEvent.ACTION_DRAG_ENTERED:
+                    dropView.setAlpha(0.65f);
+                    break;
+                case DragEvent.ACTION_DRAG_EXITED:
+                    dropView.setAlpha(1f);
+                    break;
+                case DragEvent.ACTION_DRAG_ENDED:
+                    dropView.setAlpha(1f);
+                    draggingLiveKart = false;
+                    break;
+                case DragEvent.ACTION_DROP:
+                    dropView.setAlpha(1f);
+                    if (payload[0].equals(target)) return false;
+                    if (target.isEmpty()) {
+                        sendFields("live-drop", "key", payload[0], "group", group, "phase_key", payload[3]);
+                    } else {
+                        boolean canSwap = !"individual".equals(group) && !group.equals(payload[1]);
+                        String[] choices = canSwap ? new String[]{"Add to Group", "Swap"} : new String[]{"Add to Group"};
+                        new AlertDialog.Builder(this).setTitle(payload[2] + " → " + label)
+                            .setItems(choices, (dialog, selected) -> sendFields("live-drop", "key", payload[0],
+                                "group", group, "target", target, "swap", selected == 1, "phase_key", payload[3]))
+                            .setNegativeButton("Cancel", null).show();
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return true;
+        });
+    }
+
+    private void liveKartActions(String key, String label) {
+        if (state == null) return;
+        String phase = state.optString("phase_key");
+        new AlertDialog.Builder(this).setTitle(label)
+            .setItems(new String[]{"Move to Individual Karts", "Finish Kart"}, (dialog, selected) -> {
+                if (selected == 0) {
+                    sendFields("live-drop", "key", key, "group", "individual", "phase_key", phase);
+                } else {
+                    new AlertDialog.Builder(this).setTitle("Finish " + label + "?")
+                        .setPositiveButton("Finish", (confirm, button) -> sendFields("finish-live-kart", "key", key, "phase_key", phase))
+                        .setNegativeButton("Cancel", null).show();
+                }
+            }).setNegativeButton("Cancel", null).show();
     }
 
     private void bindLiveTimer(TextView view, JSONObject item) {

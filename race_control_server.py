@@ -15,6 +15,7 @@ HELPER_COMMANDS = {
     "setup-race", "lap-karts", "create-group", "group-live", "edit-group-time", "session-clock",
     "next-group-duration", "edit-group-rules", "next-group-set", "change-group-kart",
     "assign-driver", "link-driver", "assign-helmet", "track-walk", "set-live-duration",
+    "live-drop", "finish-live-kart", "recompute-live-set",
 }
 
 

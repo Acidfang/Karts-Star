@@ -2541,9 +2541,10 @@ class TimingPoriruaApp:
         for key in keys[:64]:
             kart = self.kart_state[key]
             tx = kart["tx"]
-            row = {"kart": self.live_kart_label(tx), "laps": kart["laps"], "remaining": ""}
+            row = {"kart": self.live_kart_label(tx), "laps": kart["laps"], "remaining": "", "key": key}
             group = groups.setdefault(self.live_group_key(kart),
-                                      {"name": self.live_group_label(kart), "karts": []})
+                                      {"name": self.live_group_label(kart), "karts": [],
+                                       "drop_group": self.live_drop_group(kart)})
             group["karts"].append(row)
             walk_in = self.live_walk_in_clock(kart) if kart.get("walk_in") else None
             if walk_in:
@@ -2661,6 +2662,24 @@ class TimingPoriruaApp:
         if command == "change-group-kart":
             self.change_group_kart(action.get("group_id"), action.get("incoming"), action.get("outgoing"),
                                    action.get("phase_key"))
+            return
+        if command in ("live-drop", "finish-live-kart", "recompute-live-set"):
+            if action.get("phase_key") != self.race_control.phase_key:
+                raise ValueError("The race changed. Check Live Timing and try again.")
+            if command == "live-drop":
+                self.drop_live_kart(action.get("key"), action.get("group"), target=action.get("target"),
+                                    swap=action.get("swap") is True)
+            elif command == "finish-live-kart":
+                key = action.get("key")
+                if not isinstance(key, str) or key not in self.kart_rows:
+                    raise ValueError("This kart is no longer on track.")
+                self.finish_kart_run(key)
+            else:
+                group_id = action.get("group")
+                group = self.walk_in_groups.get(group_id) if isinstance(group_id, str) else None
+                if group is None:
+                    raise ValueError("Select a lap group with a recorded set.")
+                self.recompute_live_set(group)
             return
         if command in ("edit-group-rules", "next-group-set"):
             self.apply_group_rules_action(action)
@@ -5498,20 +5517,10 @@ class TimingPoriruaApp:
         return "break"
 
     def drag_swap_target(self, source, row, parent):
-        destination = next((group for group, item in self.live_group_rows.items() if item == parent), None)
-        if (not destination or destination[0] == "individual" or row == self.kart_rows.get(source)
-                or any(self.kart_rows.get(key) == row for key in self.finished_live_rows)):
+        target = next((key for key, item in self.kart_rows.items() if item == row), None)
+        if not parent or not target or target == source or target in self.finished_live_rows:
             return None
-        incoming = self.kart_state.get(source)
-        outgoing = next((self.kart_state[key] for key, item in self.kart_rows.items() if item == row), None)
-        if not incoming or not outgoing or self.live_group_key(incoming) == destination:
-            return None
-        if destination[0] == "walk-in":
-            group = self.live_walk_in_clock(outgoing)
-            group_id = group["id"] if group else None
-        else:
-            group_id = f"race:{destination[1]}"
-        return (group_id, incoming["tx"], outgoing["tx"], self.race_control.phase_key) if group_id else None
+        return target, self.live_drop_group(self.kart_state[target])
 
     def release_live_drag(self, event):
         drag, row, swap = self.live_drag, self.live_drop_row, self.live_swap_target
@@ -5520,25 +5529,35 @@ class TimingPoriruaApp:
             self.open_row_time_editor(event)
             return
         self.grid.configure(cursor="")
+        def apply(group_id, target=None, swap=False):
+            try:
+                self.drop_live_kart(drag[0], group_id, target=target, swap=swap)
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Move Kart", str(error), parent=self.root)
+
         if swap and row and self.grid.exists(row):
             self.grid.item(row, tags=())
-            group_id, incoming, outgoing, phase = swap
-            question = f"Replace {self.live_kart_label(outgoing)} with {self.live_kart_label(incoming)}?"
-            if messagebox.askyesno("Swap?", question, parent=self.root, default="no"):
-                try:
-                    self.change_group_kart(group_id, incoming, outgoing, phase)
-                except (ValueError, sqlite3.Error) as error:
-                    messagebox.showerror("Kart Swap", str(error), parent=self.root)
+            target, group_id = swap
+            menu = tk.Menu(self.grid, tearoff=False)
+            menu.add_command(label="Add to Group", command=lambda: apply(group_id, target))
+            if group_id not in ("individual", self.live_drop_group(self.kart_state[drag[0]])):
+                menu.add_command(label="Swap", command=lambda: apply(group_id, target, swap=True))
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
             return "break"
         if row and self.grid.exists(row):
             self.grid.item(row, tags=("live-group",))
             group = next(group for group, item in self.live_group_rows.items() if item == row)
-            try:
-                self.move_live_kart(drag[0], group)
-                if drag[0] in self.kart_rows:
-                    self.grid.see(self.kart_rows[drag[0]])
-            except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Move Kart", str(error), parent=self.root)
+            if group[0] == "race":
+                apply(f"race:{group[1]}")
+            elif group[0] == "walk-in":
+                clock = next((item for item in self.walk_in_groups.values() if item["session_id"] == group[1]), None)
+                if clock:
+                    apply(clock["id"])
+            else:
+                apply("individual")
         return "break"
 
     def move_live_kart(self, key, destination):
@@ -5591,6 +5610,51 @@ class TimingPoriruaApp:
                             individual_clock=True, walk_in=False, start_time=self.first_kart_crossing(kart))
         self.timer_tick()
         self.save_app_state()
+
+    def live_drop_group(self, kart):
+        if kart.get("shared_clock"):
+            return f"race:{kart.get('display_group') or ''}"
+        if kart.get("walk_in") and (group := self.live_walk_in_clock(kart)):
+            return group["id"]
+        return "individual"
+
+    def drop_live_kart(self, key, group_id, *, target=None, swap=False):
+        race, now = self.race_control.snapshot(), datetime.now()
+        if not isinstance(key, str) or key not in self.kart_rows or not self.kart_is_live(self.kart_state[key], race, now):
+            raise ValueError("This kart is no longer on track.")
+        if not isinstance(group_id, str) or len(group_id) > 120:
+            raise ValueError("Choose a destination group.")
+        kart = self.kart_state[key]
+        if target is not None:
+            if (not isinstance(target, str) or target == key or target not in self.kart_rows
+                    or not self.kart_is_live(self.kart_state[target], race, now)
+                    or self.live_drop_group(self.kart_state[target]) != group_id):
+                raise ValueError("The target kart changed. Check Live Timing and try again.")
+        if swap:
+            if target is None or group_id in ("individual", self.live_drop_group(kart)):
+                raise ValueError("Choose a kart in another group to replace.")
+            self.change_group_kart(group_id, kart["tx"], self.kart_state[target]["tx"], race["phase_key"])
+        elif group_id == "individual":
+            if target is None:
+                self.move_live_kart(key, ("individual",))
+            else:
+                self.group_live_karts("", [target, key])
+                self.timer_tick()
+                self.save_app_state()
+        elif group_id == self.live_drop_group(kart):
+            return
+        elif group_id.startswith("race:"):
+            if kart.get("shared_clock"):
+                self.move_live_kart(key, ("race", group_id.removeprefix("race:")))
+            else:
+                self.change_group_kart(group_id, kart["tx"], None, race["phase_key"])
+        elif group := self.walk_in_groups.get(group_id):
+            if group.get("lap_target") or group["start_time"] is None:
+                self.change_group_kart(group_id, kart["tx"], None, race["phase_key"])
+            else:
+                self.move_live_kart(key, ("walk-in", group["session_id"]))
+        else:
+            raise ValueError("That group is no longer available.")
 
     def current_live_keys(self, keys, race, now):
         primary = {}
