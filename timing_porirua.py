@@ -29,7 +29,7 @@ from app_feedback import FeedbackWindow, initialize_feedback
 from driver_profile_dialog import choose_profiles
 from driver_profiles import (DRIVER_CODE, DRIVER_QR_PREFIX, KART_QR_PREFIX, QR_TAG, DriverSignupServer,
                              helmet_tag_from_url, initialize_driver_profiles, qr_png)
-from history_replay import HistoryReplay
+from history_replay import HistoryReplay, running_lap_stats
 from kart_pixel_inventory import initialize_pixel_inventory, pixel_inventory_details
 from passing_delays import average_max_pass_seconds, passing_delays
 from race_planner import RacePlanner, grand_prix_preset_labels, race_preparation
@@ -43,7 +43,7 @@ from spectator_display import SpectatorDisplay, TrackStatusDisplay
 from spectator_monitors import connected_monitors, identify_monitors, restore_window_bounds, show_on_monitor, window_bounds
 from session_ids import session_reference
 from session_countdown_display import ACTIVE_RACE, SessionCountdownDisplay, countdown_deadline, countdown_remaining, set_countdown_running
-from timing_report import lap_report_lines, print_lap_report, ranked_karts
+from timing_report import duration_text, lap_report_lines, print_lap_report, ranked_karts
 from timing_host import TimingOwnership, launch_standby
 from track_map import AlternatePath, PitArea, TrackEditor, TrackLayout, TrackMapDisplay
 from track_survey import build_walk_draft
@@ -3365,11 +3365,11 @@ class TimingPoriruaApp:
         ttk.Combobox(toolbar, textvariable=filter_value, state="readonly", width=18, values=(
             "All karts", "Pass verified", "Not verified", "Ready", "Out of service", "Inactive", "Needs attention"
         )).pack(side="left", padx=(0, 8))
-        roster = ttk.Treeview(form, columns=("Number", "Saved name", "Timing ID", "Shutdown ID", "Status",
+        roster = ttk.Treeview(form, columns=("Number", "Saved name", "21-day avg", "Laps", "Timing ID", "Shutdown ID", "Status",
                                              "Decoder pass", "Last pass"),
                               show="headings", selectmode="browse", height=10)
         roster.grid(row=1, column=0, sticky="nsew")
-        for heading, width in zip(roster["columns"], (58, 114, 74, 80, 92, 118, 133)):
+        for heading, width in zip(roster["columns"], (58, 114, 95, 55, 74, 80, 92, 118, 133)):
             roster.heading(heading, text=heading)
             roster.column(heading, width=width, minwidth=55, anchor="w" if heading == "Saved name" else "center")
         roster.tag_configure("attention", foreground="#8b3f00")
@@ -3401,6 +3401,45 @@ class TimingPoriruaApp:
         sort_column = None
         descending = True
         rendered = None
+        lap_totals = {}
+        lap_days = set()
+        stats_queue = queue.SimpleQueue()
+        stats_running = False
+        next_stats = 0.0
+        stats_error = False
+
+        def collect_stats():
+            nonlocal lap_totals, lap_days, stats_running, stats_error
+            try:
+                result = stats_queue.get_nowait()
+            except queue.Empty:
+                form.after(80, collect_stats)
+                return
+            stats_running = False
+            stats_error = result is None
+            if result is not None:
+                lap_totals, lap_days = result
+            if self.notebook.select() == str(parent):
+                refresh()
+
+        def request_stats():
+            nonlocal stats_running, next_stats
+            now = time.monotonic()
+            if stats_running or now < next_stats:
+                return
+            stats_running, next_stats = True, now + 15
+            archive = self.database_path.with_name(DEMO_DATABASE_PATH.name)
+            if not archive.is_file():
+                archive = DEMO_DATABASE_PATH
+
+            def read():
+                try:
+                    stats_queue.put(running_lap_stats(self.database_path, archive, datetime.now()))
+                except (sqlite3.Error, OSError, ValueError):
+                    stats_queue.put(None)
+
+            threading.Thread(target=read, daemon=True).start()
+            form.after(80, collect_stats)
 
         def load(kart):
             current.clear()
@@ -3413,9 +3452,12 @@ class TimingPoriruaApp:
 
         def refresh(selected=None):
             nonlocal rendered
+            request_stats()
             terms = search.get().casefold().split()
             filter_name = filter_value.get()
             verification = self.kart_pass_verification()
+            owners = Counter(tx for kart in self.phone_fleet for tx in set(kart["timing_ids"]))
+            laps_by_kart = {}
             rows = []
             for kart in self.phone_fleet:
                 finding, stamp = verification[kart["id"]]
@@ -3431,15 +3473,27 @@ class TimingPoriruaApp:
                 ids = (*kart["timing_ids"], *kart["shutdown_ids"])
                 text = " ".join((str(kart["number"]), kart["name"], *ids)).casefold()
                 if all(term in text for term in terms):
+                    sample = [lap_totals[tx] for tx in set(kart["timing_ids"]) if owners[tx] == 1 and tx in lap_totals]
+                    count = sum(laps for laps, _ in sample)
+                    average = sum(seconds for _, seconds in sample) / count if count else None
+                    laps_by_kart[kart["id"]] = count, average
                     tags = ("attention",) if kart["issues"] else ("verified",) if finding == "Pass verified" else ()
-                    values = (kart["number"], kart["name"], ", ".join(kart["timing_ids"]), ", ".join(kart["shutdown_ids"]),
+                    values = (kart["number"], kart["name"], duration_text(average) if average is not None else "—",
+                              count, ", ".join(kart["timing_ids"]), ", ".join(kart["shutdown_ids"]),
                               availability, finding, self.format_summary_datetime(datetime.fromisoformat(stamp)) if stamp else "")
                     rows.append((str(kart["id"]), values, tags))
             if sort_column == "Last pass":
                 rows.sort(key=lambda row: verification[int(row[0])][1], reverse=descending)
             elif sort_column == "Decoder pass":
                 order = {"Pass verified": 0, "Check assignment": 1, "No pass recorded": 2, "No timing ID": 3}
-                rows.sort(key=lambda row: order[row[1][5]], reverse=not descending)
+                rows.sort(key=lambda row: order[verification[int(row[0])][0]], reverse=not descending)
+            elif sort_column == "Laps":
+                rows.sort(key=lambda row: laps_by_kart[int(row[0])][0], reverse=descending)
+            elif sort_column == "21-day avg":
+                def average_key(row):
+                    average = laps_by_kart[int(row[0])][1]
+                    return average is None, (average or 0) * (1 if descending else -1)
+                rows.sort(key=average_key)
             if rows != rendered:
                 rendered = rows
                 scroll_position = roster.yview()[0]
@@ -3452,7 +3506,8 @@ class TimingPoriruaApp:
                 roster.selection_set(visible_selection)
             if selected is not None and roster.exists(visible_selection):
                 roster.see(visible_selection)
-            status.set(f"{len(roster.get_children())} shown of {len(self.phone_fleet)} karts")
+            coverage = ("Lap average unavailable" if stats_error else f"{len(lap_days)} recorded lap days in the last 21 days")
+            status.set(f"{len(roster.get_children())} shown of {len(self.phone_fleet)} karts · {coverage}")
 
         def sort_by(column):
             nonlocal sort_column, descending
@@ -3507,6 +3562,8 @@ class TimingPoriruaApp:
             ttk.Button(panel, text="Close", command=dialog.destroy).pack(anchor="e", pady=(10, 0))
 
         def reload_selected():
+            nonlocal next_stats
+            next_stats = 0.0
             self.reload_fleet()
             kart = next((item for item in self.phone_fleet if item["id"] == current.get("id")), None)
             if kart:
@@ -3539,7 +3596,7 @@ class TimingPoriruaApp:
             status.set(f"Saved {current['name']}.")
 
         roster.bind("<<TreeviewSelect>>", select)
-        for column in ("Decoder pass", "Last pass"):
+        for column in ("21-day avg", "Laps", "Decoder pass", "Last pass"):
             roster.heading(column, command=lambda column=column: sort_by(column))
         search.trace_add("write", lambda *_: refresh())
         filter_value.trace_add("write", lambda *_: refresh())

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from queue import Empty, SimpleQueue
 import sqlite3
+from statistics import median
 from threading import Thread
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
@@ -115,6 +116,42 @@ def replay_laps(events):
         if event.scoring:
             crossings[event.tx].setdefault(event.event_key, event.stamp)
     return {tx: sorted(set(stamps.values())) for tx, stamps in crossings.items()}
+
+
+def running_lap_stats(track, archive, now):
+    """Count continuous coil-to-coil laps ending inside the last 21 days."""
+    cutoff = now - timedelta(days=21)
+    first = cutoff - timedelta(minutes=3)
+    events = read_replay(track, first, now, None)
+    if archive and archive.is_file() and archive.resolve() != track.resolve():
+        events.extend(read_replay(archive, first, now, "pixel_history"))
+
+    seen, previous = set(), {}
+    candidates = defaultdict(list)
+    for event in sorted(events, key=lambda item: item.stamp):
+        if event.stamp > now:
+            break
+        if not event.scoring:
+            previous.pop(event.tx, None)
+            continue
+        if event.event_key in seen:
+            continue
+        seen.add(event.event_key)
+        last = previous.get(event.tx)
+        previous[event.tx] = event
+        if last is None or event.stamp < cutoff or (last.session and event.session and last.session != event.session):
+            continue
+        gap = (event.stamp - last.stamp).total_seconds()
+        if 5 <= gap <= 180:
+            candidates[event.tx].append((event.stamp.date(), gap))
+    totals, dates = {}, set()
+    for tx, laps in candidates.items():
+        typical = median(seconds for _, seconds in laps)
+        ceiling = max(typical * 1.75, typical + 10)
+        running = [(day, seconds) for day, seconds in laps if seconds <= ceiling]
+        totals[tx] = len(running), sum(seconds for _, seconds in running)
+        dates.update(day for day, _ in running)
+    return totals, dates
 
 
 def replay_report(name, events, labels, drivers):
