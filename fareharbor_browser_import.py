@@ -52,8 +52,10 @@ def initialize(db):
         race_date TEXT PRIMARY KEY, checked_at TEXT NOT NULL, revision INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS fareharbor_browser_slots (
         race_date TEXT NOT NULL, slot_start TEXT NOT NULL, title TEXT NOT NULL, minutes INTEGER NOT NULL,
-        missing_once INTEGER NOT NULL DEFAULT 0,
+        missing_once INTEGER NOT NULL DEFAULT 0, booked_count INTEGER,
         PRIMARY KEY(race_date,slot_start))""")
+    if "booked_count" not in {row[1] for row in db.execute("PRAGMA table_info(fareharbor_browser_slots)")}:
+        db.execute("ALTER TABLE fareharbor_browser_slots ADD COLUMN booked_count INTEGER")
     db.execute("""CREATE TABLE IF NOT EXISTS fareharbor_booking_ids (
         booking_id TEXT PRIMARY KEY, race_date TEXT NOT NULL, slot_start TEXT NOT NULL,
         contact TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
@@ -154,14 +156,20 @@ def update_day(db, day, records, *, adopt=False):
             db.execute("INSERT INTO fareharbor_browser_slots (race_date,slot_start,title,minutes) VALUES (?,?,?,?)",
                        (day_key, slot, *fields))
         owned = {slot for slot, in db.execute("SELECT slot_start FROM fareharbor_browser_slots WHERE race_date=?", (day_key,))}
+        totals, listed_ids, complete_details = {}, {}, {}
         for record in records:
             clock = re.split(r"\s+[-\u2013\u2014]\s+", record["time"], maxsplit=1)[0]
             slot = manifest_start(clock, day, "%d/%m/%Y").strftime("%H:%M")
             if slot in owned:
-                for booking in record.get("bookings", ()):
+                parties = record.get("bookings", ())
+                counts = booked_racer_counts([booking.get("tickets", "") for booking in parties])
+                totals[slot] = totals.get(slot, 0) + record["count"]
+                complete_details[slot] = complete_details.get(slot, True) and counts is not None and counts[2] == record["count"]
+                for booking in parties:
                     booking_id = booking.get("id")
                     if not isinstance(booking_id, str) or not re.fullmatch(r"[0-9]{5,20}", booking_id):
                         raise ValueError("An invalid booking ID was displayed on the Manifest.")
+                    listed_ids.setdefault(slot, set()).add(booking_id)
                     fields = tuple(" ".join(booking.get(field, "").split())[:160] for field in ("contact", "phone", "email"))
                     fields += (driver_names(booking.get("drivers", "")), " ".join(booking.get("tickets", "").split())[:300])
                     previous = db.execute("""SELECT race_date,slot_start,contact,phone,email,drivers,tickets
@@ -175,6 +183,16 @@ def update_day(db, day, records, *, adopt=False):
                             ON CONFLICT(booking_id) DO UPDATE SET race_date=excluded.race_date,slot_start=excluded.slot_start,
                                 contact=excluded.contact,phone=excluded.phone,email=excluded.email,
                                 drivers=excluded.drivers,tickets=excluded.tickets""", (booking_id, *updated)).rowcount
+        for slot, booked_count in totals.items():
+            changed += db.execute("""UPDATE fareharbor_browser_slots SET booked_count=?
+                WHERE race_date=? AND slot_start=? AND booked_count IS NOT ?""",
+                                  (booked_count, day_key, slot, booked_count)).rowcount
+            if complete_details[slot]:
+                for booking_id, in db.execute(
+                    "SELECT booking_id FROM fareharbor_booking_ids WHERE race_date=? AND slot_start=?", (day_key, slot)
+                ).fetchall():
+                    if booking_id not in listed_ids[slot]:
+                        changed += db.execute("DELETE FROM fareharbor_booking_ids WHERE booking_id=?", (booking_id,)).rowcount
         db.execute("""INSERT INTO fareharbor_browser_sync VALUES (?,?,?) ON CONFLICT(race_date) DO UPDATE SET
             checked_at=excluded.checked_at, revision=revision+excluded.revision""",
             (day_key, datetime.now().isoformat(timespec="seconds"), int(bool(changed))))

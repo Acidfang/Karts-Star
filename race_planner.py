@@ -626,10 +626,13 @@ class RacePlanner(ttk.Frame):
             last = f"{end:%d/%m} {last}"
         return f"{first}–{last}"
 
-    def booking_tile_label(self, booking, slot, label, parties, linked_results, other_runs=()):
+    def booking_tile_label(self, booking, slot, label, parties, linked_results, other_runs=(), *, booked_count=None):
         lines = [f"Scheduled {label}", booking["race_name"]]
         sets = json.loads(booking["grand_prix_sets"])
         tickets = [party[4] for party in parties]
+        counts = booked_racer_counts(tickets)
+        if booked_count is not None and (counts is None or counts[2] != booked_count):
+            parties, tickets, counts = (), (), None
         if sets:
             lines.append(f"{len(sets) - 1} sets + {sets[-1]}-lap final" if booking["race_format"] == "Grand Prix"
                          else f"{len(sets)} {'set' if len(sets) == 1 else 'sets'}")
@@ -645,11 +648,13 @@ class RacePlanner(ttk.Frame):
             lines.append(" · ".join(part for part in (party[2], number) if part))
         if len(parties) > 2:
             lines.append(f"+{len(parties) - 2} more bookings")
-        if counts := booked_racer_counts(tickets):
+        if counts:
             adults, juniors, total, unclassified = counts
             adult_text = f"{adults}+" if adults and unclassified else "—" if unclassified else str(adults)
             junior_text = f"{juniors}+" if juniors and unclassified else "—" if unclassified else str(juniors)
             lines.extend((f"Adults {adult_text} · Juniors {junior_text}", f"Total booked {total}"))
+        elif booked_count is not None:
+            lines.append(f"Total booked {booked_count}")
 
         if linked_results:
             lines.append("Completed")
@@ -755,6 +760,9 @@ class RacePlanner(ttk.Frame):
                 SELECT slot_start, booking_id, contact, drivers, tickets, phone
                 FROM fareharbor_booking_ids WHERE race_date=? ORDER BY booking_id""", (day,)):
             parties[party[0]].append(party)
+        slot_totals = dict(self.connection.execute("""
+            SELECT slot_start, booked_count FROM fareharbor_browser_slots
+            WHERE race_date=? AND booked_count IS NOT NULL""", (day,)))
         history = self.result_history()
         linked = defaultdict(list)
         linked_ids = defaultdict(set)
@@ -783,7 +791,8 @@ class RacePlanner(ttk.Frame):
             if not results:
                 slot_end = self.booked_slot_end(slot, booking, [party[4] for party in contacts])
                 other_runs = tuple(self.results_during(slot, slot_end, history).values())
-            detail = self.booking_tile_label(booking, slot, label, contacts, results, other_runs)
+            detail = self.booking_tile_label(booking, slot, label, contacts, results, other_runs,
+                                             booked_count=slot_totals.get(booking["slot_start"]))
             background = "#404c87" if results else "#17665e"
             card = tk.Button(self.cards, text=detail,
                              background=background, activebackground="#36546b", foreground="white",
