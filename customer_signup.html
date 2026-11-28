@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en-NZ">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#121922">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Driver Registration | Indoor Raceway Porirua</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #121922;
+      color: #f4f6fa;
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      --muted: #b7c2d0;
+      --yellow: #ffcc53;
+      --line: #657386;
+      --surface: #192330;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: 100%; max-width: 488px; margin: 0 auto; padding: 28px 24px 40px; }
+    header { display: flex; justify-content: center; margin-bottom: 34px; }
+    header img { width: 100%; max-width: 278px; height: auto; object-fit: contain; }
+    h1 { margin: 0; font-size: 29px; font-size: clamp(29px, 7.6vw, 36px); line-height: 1.12; letter-spacing: -.025em; }
+    p { margin: 0; }
+    .intro, .privacy { color: var(--muted); }
+    .intro { margin: 12px 0 24px; }
+    form { display: grid; grid-gap: 14px; }
+    .field { display: grid; grid-gap: 5px; font-weight: 600; }
+    input[type="text"], select {
+      width: 100%; min-height: 52px; color: inherit; background: var(--surface); border: 1px solid var(--line);
+      border-radius: 9px; padding: 0 14px; font: inherit;
+    }
+    :focus-visible { outline: 2px solid var(--yellow); outline-offset: 3px; }
+    .risk { margin: 4px 0 0; padding: 12px 14px 10px; border: 1px solid var(--line); border-radius: 9px; }
+    .risk h2 { margin: 0 0 4px; font-size: 16px; }
+    .risk p { color: var(--muted); font-size: 14px; line-height: 1.42; }
+    .check { display: flex; align-items: flex-start; gap: 9px; min-height: 44px; padding-top: 10px; cursor: pointer; }
+    .check input { flex: 0 0 20px; height: 20px; margin: 1px 0 0; accent-color: var(--yellow); }
+    .check span { font-size: 14px; line-height: 1.4; }
+    button {
+      min-height: 54px; border: 0; border-radius: 9px; color: #121922; background: var(--yellow);
+      font: 750 18px/1.2 system-ui, sans-serif; cursor: pointer;
+    }
+    button:hover { background: #ffda7b; }
+    .privacy { font-size: 13px; line-height: 1.5; }
+    .app-link { display: inline-block; margin-top: 20px; color: var(--yellow); font-size: 14px; }
+    .driver-pass { margin-top: 20px; }
+    .driver-pass img { display: block; width: 100%; max-width: 232px; height: auto; border-radius: 6px; }
+    .driver-pass a { display: inline-block; margin: 16px 16px 0 0; color: var(--yellow); }
+    .photo-form { margin-top: 24px; }
+    .booking-history { white-space: pre-line; }
+    input[type="file"] { width: 100%; min-height: 44px; padding-top: 8px; font: inherit; }
+    .remove-photo { background: var(--surface); color: inherit; border: 1px solid var(--line); }
+    .remove-photo:hover { background: #263447; }
+    .error { color: #ffb0aa; margin: 0 0 14px; font-weight: 600; }
+    .code {
+      display: block; padding: 16px; width: fit-content; max-width: 100%; overflow-wrap: anywhere;
+      border: 1px solid var(--line); border-radius: 9px; color: var(--yellow);
+      font: 700 22px/1.3 monospace; font-size: clamp(18px, 6.2vw, 26px); user-select: all;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <header><img src="/brand.png" alt="Indoor Raceway Porirua" width="768" height="245"></header>
+    <h1>{{heading}}</h1>
+    <p class="intro">{{intro}}</p>
+    <p class="error" role="alert" {{error_visibility}}>{{error}}</p>
+    <p class="intro" role="status" {{notice_visibility}}>{{notice}}</p>
+    <form method="post" enctype="multipart/form-data" action="{{registration_action}}" {{form_visibility}}>
+      <input type="hidden" name="request_key" value="{{request_key}}">
+      <input type="hidden" name="risk_version" value="{{risk_version}}">
+      <label class="field">First name
+        <input type="text" name="first_name" value="{{first_name}}" autocomplete="given-name" maxlength="60" required>
+      </label>
+      <label class="field">Last name
+        <input type="text" name="last_name" value="{{last_name}}" autocomplete="family-name" maxlength="60" required>
+      </label>
+      <label class="field">Race length
+        <select name="race_minutes">
+          <option value="">Choose at the venue</option>
+          <option value="10">10 minutes</option><option value="15">15 minutes</option>
+          <option value="20">20 minutes</option><option value="30">30 minutes</option>
+          <option value="45">45 minutes</option><option value="60">60 minutes</option>
+        </select>
+      </label>
+      <label class="field">Driver photo (optional)
+        <input type="file" name="driver_photo" accept="image/*" capture="user" aria-describedby="photo-use">
+      </label>
+      <p id="photo-use" class="privacy">If you add a photo, spectators at Indoor Raceway can see it beside your kart on the live track map.</p>
+      <section class="risk" aria-labelledby="risk-title">
+        <h2 id="risk-title">Karting risks</h2>
+        <p>Karting involves collisions, sudden stops and a risk of serious injury. Wear the required safety gear and follow the safety briefing, track signals and staff instructions. Tell staff if anything affects your ability to drive safely. Check with staff about parent or guardian consent for children.</p>
+        <label class="check">
+          <input type="checkbox" name="risk" value="accepted" required>
+          <span>I have read and understand the karting risks and safety instructions.</span>
+        </label>
+      </section>
+      <p class="privacy" {{helmet_visibility}}>This registration will link helmet {{helmet_name}} to your profile.</p>
+      <button type="submit">{{profile_button}}</button>
+      <p class="privacy">Indoor Raceway Porirua uses your name and acknowledgement for registration and race results. Ask staff at 3 Raiha Street to access or correct your information.</p>
+    </form>
+    <section class="driver-pass" {{result_visibility}}>
+      <img src="{{pass_url}}" alt="Your permanent driver QR code" width="232" height="232">
+      <output class="code">{{code}}</output>
+      <a href="{{save_url}}" download>Save QR to your phone</a>
+      <a href="{{new_url}}">Register another driver</a>
+      <form class="photo-form" method="post" action="{{registration_action}}">
+        <h2>Book a race</h2>
+        <p class="privacy">Choose a preferred time on a 15-minute boundary. Race staff confirm the booking here.</p>
+        <input type="hidden" name="request_key" value="{{request_key}}">
+        <label class="field">Date <input required type="date" name="booking_date" min="{{booking_today}}" max="{{booking_limit}}"></label>
+        <label class="field">Preferred start <input required type="time" name="booking_time" min="09:30" max="19:45" step="900" value="09:30"></label>
+        <label class="field">Race length
+          <select required name="race_minutes">
+            <option value="10" {{selected_10}}>10 minutes</option><option value="15" {{selected_15}}>15 minutes</option>
+            <option value="20" {{selected_20}}>20 minutes</option><option value="30" {{selected_30}}>30 minutes</option>
+            <option value="45" {{selected_45}}>45 minutes</option><option value="60" {{selected_60}}>60 minutes</option>
+          </select>
+        </label>
+        <button type="submit" name="action" value="book">Request booking</button>
+        <p class="booking-history" {{booking_history_visibility}}>{{booking_history}}</p>
+      </form>
+      <form class="photo-form" method="post" action="{{registration_action}}" {{helmet_visibility}}>
+        <input type="hidden" name="request_key" value="{{request_key}}">
+        <button type="submit" name="action" value="helmet">Link helmet {{helmet_name}}</button>
+      </form>
+      <form class="photo-form" method="post" action="{{registration_action}}">
+        <input type="hidden" name="request_key" value="{{request_key}}">
+        <label class="field">Race length
+          <select name="race_minutes">
+            <option value="">Choose at the venue</option>
+            <option value="10" {{selected_10}}>10 minutes</option><option value="15" {{selected_15}}>15 minutes</option>
+            <option value="20" {{selected_20}}>20 minutes</option><option value="30" {{selected_30}}>30 minutes</option>
+            <option value="45" {{selected_45}}>45 minutes</option><option value="60" {{selected_60}}>60 minutes</option>
+          </select>
+        </label>
+        <button type="submit" name="action" value="duration">Save race length</button>
+      </form>
+      <form class="photo-form" method="post" enctype="multipart/form-data" action="{{photo_url}}">
+        <input type="hidden" name="request_key" value="{{request_key}}">
+        <label class="field">{{photo_heading}}
+          <input type="file" name="driver_photo" accept="image/*" capture="user" aria-describedby="saved-photo-use">
+        </label>
+        <p id="saved-photo-use" class="privacy">Your photo is optional. Spectators at Indoor Raceway can see it beside your kart on the live track map.</p>
+        <button type="submit" name="action" value="photo">Save photo</button>
+        <button class="remove-photo" type="submit" name="action" value="remove_photo" {{remove_photo_visibility}}>Remove photo</button>
+      </form>
+    </section>
+    <a class="app-link" href="{{apk_href}}" download {{apk_visibility}}>Download the Android app</a>
+  </main>
+</body>
+</html>

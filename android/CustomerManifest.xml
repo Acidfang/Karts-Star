@@ -1,0 +1,19 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="nz.indoorraceway.customer" android:versionCode="3" android:versionName="1.2">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <application android:label="Indoor Raceway Drivers" android:allowBackup="false"
+        android:usesCleartextTraffic="true" android:theme="@android:style/Theme.Material.NoActionBar">
+        <provider android:name=".DriverPhotoProvider" android:authorities="nz.indoorraceway.customer.photo"
+            android:exported="false" android:grantUriPermissions="true" />
+        <activity android:name="nz.indoorraceway.control.ScanActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".CustomerActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
