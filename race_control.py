@@ -17,6 +17,7 @@ DEFAULT_GRAND_PRIX_FINAL_LAPS = 15
 PREPARATION_MINUTES = {"Warm-up": 5, "Practice": 5, "Qualifying": 5}
 SPEED_PRESETS = {"speed1": 2100, "speed2": 2500, "speed3": 3000, "speed4": 4000}
 FINISH_RED_SECONDS = 60
+DECODER_SETTLE_SECONDS = 6
 
 
 def booking_group_name(ids):
@@ -59,6 +60,12 @@ def grand_prix_plan(count, default, overrides="", final=DEFAULT_GRAND_PRIX_FINAL
     return (*lap_set_plan(count, default, overrides), final)
 
 
+def trim_laps_after(laps, last_crossing, cutoff):
+    while laps and last_crossing > cutoff:
+        last_crossing -= timedelta(seconds=laps.pop())
+    return last_crossing
+
+
 class RaceControl:
     def __init__(self):
         self.lock = Lock()
@@ -71,6 +78,8 @@ class RaceControl:
         self.kart_names = {}
         self.upcoming_bookings = {}
         self.name = "Open session"
+        self.finished_name = None
+        self.renamed = False
         self.drivers = ()
         self.driver_profiles = {}
         self.driver_assignments = {}
@@ -104,8 +113,10 @@ class RaceControl:
         self.entry_groups = {}
         self.entry_after = {}
         self.retired_karts = ()
+        self.lap_reset_at = None
         self.phase_start = None
         self.set_finished_at = None
+        self.accept_finish_crossings = False
         self.between_set_last_crossing = None
         self.completed_timed_reports = []
         self.leader_laps = 0
@@ -147,6 +158,7 @@ class RaceControl:
         phases = tuple(Phase(label, preparation[label]) for label in RACE_FORMATS[race_format]
                        if preparation.get(label, 0) > 0)
         self.name = name
+        self.renamed = False
         self.booking_key = booking_key
         self.booking_ids = tuple(booking_ids)
         self.series_id = uuid4().hex
@@ -165,6 +177,7 @@ class RaceControl:
         self._prepare()
 
     def _prepare(self):
+        self.finished_name = None
         self.phase_key = uuid4().hex
         self.session_id = session_reference("R", datetime.now())
         self.remaining = self.phase.clock_seconds if self.phase.clock_seconds is not None else self.phase.minutes * 60
@@ -186,8 +199,10 @@ class RaceControl:
         self.entry_groups = {}
         self.entry_after = {}
         self.retired_karts = ()
+        self.lap_reset_at = None
         self.phase_start = None
         self.set_finished_at = None
+        self.accept_finish_crossings = False
         self.between_set_last_crossing = None
         self.leader_laps = 0
 
@@ -261,7 +276,7 @@ class RaceControl:
         with self.lock:
             self._expire(perf_counter())
             between_sets = (self.status == "Finished" and self.phase.set_number
-                            and self.index + 1 < len(self.phases) and self.leader_laps >= self.phase.laps)
+                            and self.index + 1 < len(self.phases))
             if phase != self.phase_key or (self.status not in ("Ready", "Running", "Paused") and not between_sets):
                 raise ValueError("This race is no longer accepting karts.")
             roster = self.lap_karts if self.phase.laps else self.timed_karts or tuple(self.passes)
@@ -290,7 +305,25 @@ class RaceControl:
 
     @property
     def auto_lap_roster(self):
-        return self.format == "Grand Prix" and self.phase.laps > 0 and not self.lap_roster_manual
+        return self.phase.laps > 0 and not self.lap_roster_manual
+
+    def rename(self, name, phase_key):
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
+            raise ValueError("Enter a race name from 1 to 100 characters.")
+        with self.lock:
+            self._expire(perf_counter())
+            if phase_key != self.phase_key or (self.status == "Finished" and self.index + 1 == len(self.phases)):
+                raise ValueError("This race has finished or changed.")
+            self.name = name.strip()
+            self.renamed = True
+
+    def rename_entry_group(self, old_name, name, phase_key):
+        with self.lock:
+            if phase_key != self.phase_key:
+                raise ValueError("The race phase changed.")
+            for tx, label in self.entry_groups.items():
+                if label == old_name:
+                    self.entry_groups[tx] = name
 
     def edit_lap_targets(self, targets, *, phase_key, expected_plan):
         if not targets or any(type(laps) is not int or not 1 <= laps <= 999 for laps in targets):
@@ -363,15 +396,18 @@ class RaceControl:
             if self.status == "Ready" and clock is None:
                 self.remaining = minutes * 60
 
-    def _finish(self, now, deadline=None, reached_target=False):
-        self.set_finished_at = self.wall_time(now if deadline is None else deadline)
+    def _finish(self, now, deadline=None, reached_target=False, crossing=None):
+        self.set_finished_at = crossing or self.wall_time(now if deadline is None else deadline)
+        self.accept_finish_crossings = deadline is not None or reached_target
         self.status = "Finished"
         self.signal = "Red"
         self.red_until = now + FINISH_RED_SECONDS
-        report = self._finished_report(self.wall_time(now if deadline is None else deadline))
+        report = self._finished_report(self.set_finished_at)
         if report is not None:
-            report["auto_print"] = deadline is not None or reached_target
+            report["auto_print"] = deadline is not None or reached_target or bool(self.phase.set_number)
             self.completed_timed_reports.append(report)
+        if self.index == len(self.phases) - 1:
+            self.finished_name, self.name = self.name, "Open session"
 
     def finish_kart(self, tx, phase):
         with self.lock:
@@ -387,6 +423,47 @@ class RaceControl:
             if all(kart in self.retired_karts or (self.phase.laps and self.lap_target_met(kart)) for kart in roster):
                 self._apply("finish", now)
 
+    def reset_current_laps(self, phase, expected_set, reset_at):
+        with self.lock:
+            now = perf_counter()
+            self._expire(now)
+            if (phase != self.phase_key or expected_set != (self.phase.set_number or 1)
+                    or not self.phase.laps or self.status not in ("Running", "Paused")):
+                raise ValueError("The current lap set changed or finished.")
+            self.passes.clear()
+            self.lap_times.clear()
+            self.last_scored.clear()
+            self.rebase_crossing.clear()
+            self.leader_laps = 0
+            self.lap_reset_at = reset_at
+            self.phase_start = reset_at
+            self.started_at = now
+
+    def transfer_timed_kart(self, tx, phase, earlier_passes):
+        with self.lock:
+            now = perf_counter()
+            self._expire(now)
+            roster = self.timed_karts or tuple(self.passes)
+            if (self.phase.laps or phase != self.phase_key or self.status not in ("Running", "Paused")
+                    or tx not in roster or tx in self.retired_karts):
+                raise ValueError("This kart is no longer in the timed race.")
+            driver = self.driver_assignments.get(tx, {})
+            self.retired_karts = (*self.retired_karts, tx)
+            earlier_laps = [(later[0] - first[0]).total_seconds() for first, later in zip(earlier_passes, earlier_passes[1:])]
+            if earlier_laps:
+                last, event_key = earlier_passes[-1]
+                self.passes[tx] = (last, len(earlier_laps), event_key, min(earlier_laps), earlier_laps[-1])
+                self.lap_times[tx] = earlier_laps
+                self.last_scored[tx] = last
+            else:
+                for mapping in (self.passes, self.lap_times, self.last_scored, self.driver_assignments):
+                    mapping.pop(tx, None)
+            self.leader_laps = max((result[1] for kart, result in self.passes.items() if kart not in self.retired_karts),
+                                  default=0)
+            if all(kart in self.retired_karts for kart in roster):
+                self._apply("finish", now)
+            return driver
+
     def lap_target_met(self, tx):
         return tx in self.passes and self.passes[tx][1] >= self.phase.laps
 
@@ -396,7 +473,13 @@ class RaceControl:
         laps = {tx: tuple(times) for tx, times in self.lap_times.items()}
         if self.phase.laps:
             laps.update((tx, ()) for tx in self.lap_karts if tx not in laps)
-        label = f"{booking_group_name(self.booking_ids) or self.name} / {self.phase.name}"
+        name = self.finished_name or self.name
+        booking = booking_group_name(self.booking_ids)
+        if booking and self.renamed:
+            name = f"{booking} · {name}"
+        elif booking:
+            name = booking
+        label = f"{name} / {self.phase.name}"
         if self.phase.laps and not self.phase.set_number:
             label += f" · Leg {self.leg_number}"
         return {
@@ -404,8 +487,7 @@ class RaceControl:
             "session_name": label,
             **({"booking_key": self.booking_key, "booking_ids": self.booking_ids}
                if self.booking_key and (self.phase.name.startswith("Race") or self.phase.set_number) else {}),
-            **({"lap_series": self.series_id, "lap_set": self.phase.set_number}
-               if self.phase.set_number and self.leader_laps >= self.phase.laps else {}),
+            **({"lap_series": self.series_id, "lap_set": self.phase.set_number} if self.phase.set_number else {}),
             "start_time": self.phase_start,
             "end_time": max(self.phase_start, end),
             "kart_count": len(laps),
@@ -424,8 +506,7 @@ class RaceControl:
         with self.lock:
             if self.status != "Finished" or not self.passes:
                 return None
-            end = (self.wall_time(self.red_until - FINISH_RED_SECONDS) if self.red_until is not None
-                   else max(result[0] for result in self.passes.values()))
+            end = self.set_finished_at or max(result[0] for result in self.passes.values())
             return self._finished_report(end)
 
     def _begin(self, now):
@@ -442,20 +523,22 @@ class RaceControl:
     def take_timed_reports(self):
         with self.lock:
             self._expire(perf_counter())
-            reports = self.completed_timed_reports
-            self.completed_timed_reports = []
-            return reports
+            cutoff = datetime.now() - timedelta(seconds=DECODER_SETTLE_SECONDS)
+            ready = [report for report in self.completed_timed_reports if report["end_time"] <= cutoff]
+            self.completed_timed_reports = [report for report in self.completed_timed_reports if report["end_time"] > cutoff]
+            return ready
 
     def save_state(self):
         with self.lock:
             return deepcopy({
                 **{key: getattr(self, key) for key in (
-                    "name", "format", "index", "status", "signal", "slowdown", "target", "speed_settings", "phase_key", "booking_key",
+                    "name", "finished_name", "renamed", "format", "index", "status", "signal", "slowdown", "target", "speed_settings", "phase_key", "booking_key",
                     "booking_ids",
                     "remaining", "clock_elapsed", "passes", "lap_times", "leader_laps", "phase_start", "completed_timed_reports", "session_id", "series_id",
                     "drivers", "driver_profiles", "driver_assignments", "clock_held", "last_scored", "rebase_crossing",
                     "lap_karts", "lap_roster_manual", "previous_lap_karts", "completed_set_laps", "set_finished_at",
-                    "entry_groups", "entry_after",
+                    "accept_finish_crossings",
+                    "entry_groups", "entry_after", "lap_reset_at",
                     "between_set_last_crossing", "timed_karts", "leg_number", "retired_karts", "manual_clock",
                 )},
                 "phases": [asdict(phase) for phase in self.phases],
@@ -472,6 +555,8 @@ class RaceControl:
                 elif key in ("started_at", "pending_until", "red_until", "auto_start_since") and value is not None:
                     value -= self.clock_offset
                 setattr(self, key, value)
+            if self.status == "Finished" and self.index == len(self.phases) - 1 and self.name != "Open session":
+                self.finished_name, self.name = self.name, "Open session"
             if "lap_roster_manual" not in saved:
                 self.lap_roster_manual = bool(self.lap_karts)
             if "manual_clock" not in saved:
@@ -560,8 +645,8 @@ class RaceControl:
                         self.driver_assignments = {}
                     if self.format == "Grand Prix":
                         self.previous_lap_karts = tuple(self.lap_karts or self.timed_karts)
-                        self.lap_karts = ()
-                        self.lap_roster_manual = False
+                        if not self.lap_roster_manual:
+                            self.lap_karts = ()
                     elif not previous_set and not self.lap_karts:
                         self.lap_karts = self.timed_karts
                 self._prepare()
@@ -569,12 +654,13 @@ class RaceControl:
                 self.leg_number += 1
                 self.driver_assignments = {}
                 self._prepare()
-            case _ if command.startswith("set-laps:") and self.status == "Ready" and self.phase.set_number:
+            case _ if command.startswith("set-laps:") and self.status == "Ready" and self.phase.laps:
                 value = command.removeprefix("set-laps:")
                 if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= 999:
                     raise ValueError("Enter 1 to 999 laps for this set.")
                 phases = list(self.phases)
-                phases[self.index] = replace(self.phase, laps=int(value))
+                phases[self.index] = replace(self.phase, laps=int(value),
+                                             scheduled_laps=self.phase.scheduled_laps or self.phase.laps)
                 self.phases = tuple(phases)
             case _ if command.startswith("booking:") and command[8:] in self.upcoming_bookings:
                 start, runs, ids, _, arguments = self.upcoming_bookings[command[8:]]
@@ -682,7 +768,7 @@ class RaceControl:
                 state["booking_key"] = self.booking_key
                 state["booking_ids"] = self.booking_ids
                 state["phase_start"] = self.phase_start
-                state["lap_finish_at"] = self.set_finished_at if self.phase.laps and self.leader_laps >= self.phase.laps else None
+                state["lap_finish_at"] = self.set_finished_at if self.phase.laps and self.status == "Finished" else None
                 state["phase_plan"] = self.phases
                 state["driver_names_by_tx"] = {tx: driver["name"] for tx, driver in self.driver_assignments.items()}
                 state["end_time"] = (
@@ -699,7 +785,7 @@ class RaceControl:
                 ]
             if mobile:
                 state.update({
-                    "clock_edit_supported": True,
+                    "clock_edit_supported": False,
                     "driver_link_supported": True,
                     "speed_presets": SPEED_PRESETS,
                     "kart_count": len(ordered),
@@ -719,7 +805,7 @@ class RaceControl:
     def rearm_lap_set(self, tx, crossing, received_monotonic, delay_seconds):
         with self.lock:
             if (self.status != "Finished" or not self.phase.set_number or self.index + 1 >= len(self.phases)
-                    or tx not in self.lap_karts or not any(self.lap_target_met(kart) for kart in self.lap_karts)
+                    or tx not in self.lap_karts
                     or not self.set_finished_at):
                 return False
             last = max(self.set_finished_at, self.between_set_last_crossing or self.set_finished_at)
@@ -735,9 +821,13 @@ class RaceControl:
                     lap_entry_seconds=0, allow_timed_entry=False):
         with self.lock:
             self._expire(received_monotonic)
-            if transponder in self.retired_karts or (transponder in self.entry_after and
+            if (self.lap_reset_at is not None and pass_time < self.lap_reset_at) or transponder in self.retired_karts or (
+                                                     transponder in self.entry_after and
                                                      pass_time < self.entry_after[transponder]):
                 return False
+            late = (self.status == "Finished" and self.accept_finish_crossings and self.set_finished_at
+                    and pass_time <= self.set_finished_at and transponder in self.passes
+                    and any(report["session_id"] == self.session_id for report in self.completed_timed_reports))
             joining = self.phase.laps and transponder not in self.lap_karts
             if joining and (not self.auto_lap_roster or lap_entry_seconds <= 0 or self.clock_held
                             or self.status not in ("Ready", "Running")
@@ -760,7 +850,7 @@ class RaceControl:
                 delay = max(0, (self.wall_time(received_monotonic) - pass_time).total_seconds())
                 self._begin(max(self.auto_start_since, received_monotonic - delay))
                 self.signal = "Green"
-            if self.status != "Running" or received_monotonic < self.started_at:
+            if not late and (self.status != "Running" or received_monotonic < self.started_at):
                 return self.status not in ("Ready", "Finished")
             entry = self.passes.get(transponder)
             if entry and self.phase.laps and entry[1] >= self.phase.laps:
@@ -781,6 +871,28 @@ class RaceControl:
                 times.append(last)
                 self.last_scored[transponder] = pass_time
             self.leader_laps = max(self.leader_laps, laps)
-            if self.phase.laps and laps >= self.phase.laps:
-                self._finish(received_monotonic, reached_target=True)
+            if late:
+                if self.phase.laps and laps >= self.phase.laps:
+                    self.set_finished_at = min(self.set_finished_at, pass_time)
+                    for tx, when in tuple(self.last_scored.items()):
+                        if when > self.set_finished_at:
+                            self.trim_laps_at_finish(tx, self.set_finished_at)
+                    self.leader_laps = max((entry[1] for entry in self.passes.values()), default=0)
+                for index, report in enumerate(self.completed_timed_reports):
+                    if report["session_id"] == self.session_id:
+                        self.completed_timed_reports[index] = {**self._finished_report(self.set_finished_at),
+                                                               "auto_print": report["auto_print"]}
+                        break
+            elif self.phase.laps and laps >= self.phase.laps:
+                self._finish(received_monotonic, reached_target=True, crossing=pass_time)
             return True
+
+    def trim_laps_at_finish(self, tx, cutoff):
+        _, _, event, _, _ = self.passes[tx]
+        times = self.lap_times[tx]
+        when = trim_laps_after(times, self.last_scored[tx], cutoff)
+        self.passes[tx] = (when, len(times), event, min(times, default=None), times[-1] if times else None)
+        if times:
+            self.last_scored[tx] = when
+        else:
+            self.last_scored.pop(tx, None)

@@ -5,7 +5,7 @@ import subprocess
 from threading import Thread
 from time import monotonic
 
-from pixel_timer_frame import race_display_frame, race_display_text
+from pixel_timer_frame import race_display_frame, serial_display_text
 
 
 class RaceTimerOutput:
@@ -76,7 +76,7 @@ class RaceTimerOutput:
             self.live_phase = phase
             packet = race_display_frame(state).hex()
             if self.resend or transition or packet != self.last_frame or now - self.last_sent >= 2:
-                self.pending = (packet, race_display_text(state) or "blank",
+                self.pending = (packet, serial_display_text(state),
                                 (phase[1] if phase else "No active lap or time session") if transition else "")
                 self.process.stdin.write(packet + "\n")
                 self.process.stdin.flush()

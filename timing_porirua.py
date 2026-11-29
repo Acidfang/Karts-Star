@@ -33,7 +33,10 @@ from history_replay import HistoryReplay, running_lap_stats
 from kart_pixel_inventory import initialize_pixel_inventory, pixel_inventory_details
 from passing_delays import average_max_pass_seconds, passing_delays
 from race_planner import RacePlanner, grand_prix_preset_labels, race_preparation
-from race_control import RACE_FORMATS, RaceControl, booking_group_name, grand_prix_plan, lap_set_plan
+from race_control import (
+    DECODER_SETTLE_SECONDS, RACE_FORMATS, RaceControl, booking_group_name, grand_prix_plan, lap_set_plan,
+    trim_laps_after,
+)
 from race_control_panel import RaceControlPanel
 from race_control_server import find_lan_address
 from rebuild_history_groups import initialize_history_groups
@@ -49,7 +52,9 @@ from track_map import AlternatePath, PitArea, TrackEditor, TrackLayout, TrackMap
 from track_survey import build_walk_draft
 
 
-DECODER_PATH = Path(r"C:\Program Files (x86)\Pixelcom\Pixel Decoder Service\Decoder17service.exe")
+DECODER_VENDOR_DIR = Path(os.environ.get("INDOOR_RACEWAY_DECODER_VENDOR_DIR") or (
+    Path(os.environ.get("ProgramFiles(x86)") or os.environ.get("ProgramFiles", "")) / "Pixelcom" / "Pixel Decoder Service"
+))
 ATTACH_WINDOW_TITLE = "Pixel Decoder Service"
 STD_OUTPUT_HANDLE = -11
 DATABASE_PATH = Path(__file__).with_name("timing_porirua_hits.sqlite3")
@@ -149,6 +154,7 @@ class TimingPoriruaApp:
         self.headless = headless
         self.saved_displays = {}
         self.summary_sessions = {}
+        self.session_history_totals = {}
         self.next_booking_highlight = 0.0
         self.kart_numbers = {}
         self.spectator = None
@@ -494,6 +500,7 @@ class TimingPoriruaApp:
         self.live_group_menu.add_command(label="Add Kart")
         self.live_group_menu.add_command(label="Kart Swap")
         self.live_group_menu.add_command(label="Recompute Current Set")
+        self.live_group_menu.add_command(label="Finish Current Set?")
         for column in columns:
             self.grid.column(column, width={"Session ID": 175, "EditTime": 80, "StartTime": 155}.get(column, 105), anchor="w")
         self.apply_live_columns()
@@ -866,8 +873,6 @@ class TimingPoriruaApp:
         if recent:
             finish, finished = recent
             reading = self.countdown_display.flash_lap_finish(reading, finished, (now - finish).total_seconds())
-        if reading.get("set_laps_max", 0) >= 100:
-            reading = {**reading, "show_max_laps": int(captured_at / 2) % 2 == 0}
         self.track_clock_sample = (race, reading, now, captured_at, keys)
         return reading
 
@@ -905,11 +910,12 @@ class TimingPoriruaApp:
             row=0, column=1, sticky="e"
         )
 
-        columns = ("Session ID", "Name", "Scheduled", "StartTime", "EndTime", "FareHarbor ID", "KartCount", "Karts", "Drivers", "Passes", "Laps")
-        self.sessions_tree = ttk.Treeview(parent, columns=columns, show="headings", selectmode="browse")
+        columns = ("Session ID", "Scheduled", "StartTime", "EndTime", "FareHarbor ID", "KartCount", "Karts", "Drivers", "Passes", "Laps")
+        self.sessions_tree = ttk.Treeview(parent, columns=columns, show=("tree", "headings"), selectmode="browse")
+        self.sessions_tree.heading("#0", text="Name")
+        self.sessions_tree.column("#0", width=190, minwidth=120, stretch=False)
         widths = {
             "Session ID": 175,
-            "Name": 140,
             "Scheduled": 225,
             "StartTime": 170,
             "EndTime": 170,
@@ -951,7 +957,7 @@ class TimingPoriruaApp:
                     status = "Decoder bridge running · Heartbeat overdue"
             if self.decoder_mutex_exists("IndoorRacewayDecoderSpare"):
                 status += " · Spare ready"
-            elif DECODER_PATH.with_name("Decoder17.dll").is_file():
+            elif (DECODER_VENDOR_DIR / "Decoder17.dll").is_file():
                 self.start_receiver(status)
                 return
             self.decoder_status.set(status)
@@ -959,7 +965,7 @@ class TimingPoriruaApp:
         if self.attached_console_pid is not None or self.attach_existing_console():
             self.decoder_status.set("Reading from the Pixel Decoder Service")
             return
-        if not DECODER_PATH.with_name("Decoder17.dll").is_file():
+        if not (DECODER_VENDOR_DIR / "Decoder17.dll").is_file():
             self.decoder_status.set("Decoder unavailable · Pixelcom library missing")
             return
 
@@ -1040,6 +1046,7 @@ class TimingPoriruaApp:
         if not entries:
             return 0
 
+        entries.sort(key=lambda entry: (entry[5][2], entry[3]))
         inserted = []
         with self.db_connection:
             for path, record, receipt, receipt_epoch, fresh, hit in entries:
@@ -1244,7 +1251,8 @@ class TimingPoriruaApp:
         previous_key = self.active_session_karts.get(tx)
         previous = self.kart_state.get(previous_key, {})
         independent = bool(previous.get("auto_timer") and not previous.get("timer_finished")
-                           and countdown_remaining(previous, received_at) > timedelta(0))
+                           and pass_time >= previous["start_time"]
+                           and countdown_remaining(previous, pass_time) >= timedelta(0))
         group = self.find_walk_in_group(tx, received_at)
         group_kart = self.kart_state.get(group["karts"][tx], {}) if group else {}
         missed_minutes = None
@@ -1254,7 +1262,7 @@ class TimingPoriruaApp:
             group = None
         group_running = (group is not None and not group["finished"] and not group.get("manual_end")
                          and not group_kart.get("manual_finish")
-                         and not self.group_end_time(group, pass_time))
+                         and (not (end := self.group_end_time(group, pass_time)) or pass_time <= end))
         if group_running or (group and group.get("lap_target") and not group["finished"]):
             assigned = group.get("kart_armed_at", {}).get(tx)
             if not assigned or pass_time >= assigned:
@@ -1262,14 +1270,19 @@ class TimingPoriruaApp:
             return self.route_walk_in_crossing(group, hit_data, pass_string, received_at, received_monotonic,
                                                store_hit, recovering)
 
+        race = self.race_control
+        if (not independent and previous.get("shared_phase") == race.phase_key and race.status == "Finished"
+                and race.record_pass(tx, pass_time, received_monotonic,
+                                     self.build_event_key(tx, hits, source_timestamp_text))):
+            if store_hit:
+                self.record_hit(tx, hits, pass_time, received_at, used_source_precision, source_timestamp_text,
+                                pass_string, None, f"{race.session_id}:{tx}", "lap-race" if race.phase.laps else "live")
+            return race.session_id
+
         if not independent and self.race_control.rearm_lap_set(
                 tx, pass_time, received_monotonic, set_rearm):
             enrolled = tx in self.race_control.lap_karts or tx in self.race_control.timed_karts
         finished_kart, finished_at = self.last_finished_run(tx, previous, pass_time)
-        if group and group["finished"] and group_kart and not group.get("lap_target"):
-            deadline = self.group_end_time(group, received_at)
-            if deadline and pass_time <= deadline and (finished_at is None or deadline > finished_at):
-                finished_kart, finished_at = group_kart, deadline
         known_next_set = self.race_control.auto_lap_roster and tx in self.race_control.previous_lap_karts
         explicitly_entered = queued or ((enrolled or known_next_set)
                                         and self.race_control.status in ("Ready", *ACTIVE_RACE)
@@ -1280,7 +1293,7 @@ class TimingPoriruaApp:
             waiting = pass_time < last_crossing + timedelta(seconds=kart_rearm)
             if waiting and pass_time > last_crossing:
                 finished_kart["post_finish_crossing"] = pass_time
-        retired = tx in self.race_control.retired_karts and not (queued and self.race_control.status == "Finished")
+        retired = tx in self.race_control.retired_karts and self.race_control.status in ACTIVE_RACE
         if waiting or retired:
             reference = finished_kart["display_id"] if waiting else self.race_control.session_id
             if store_hit:
@@ -1535,6 +1548,9 @@ class TimingPoriruaApp:
         )
         self.db_connection.execute(
             "CREATE TABLE IF NOT EXISTS automatic_print_receipts (job_id TEXT PRIMARY KEY)"
+        )
+        self.db_connection.execute(
+            "CREATE TABLE IF NOT EXISTS automatic_print_jobs (job_id TEXT PRIMARY KEY, report TEXT NOT NULL)"
         )
         self.db_connection.execute(
             "CREATE TABLE IF NOT EXISTS completed_sessions (result_id TEXT PRIMARY KEY, result TEXT NOT NULL)"
@@ -1825,9 +1841,10 @@ class TimingPoriruaApp:
         if not hasattr(self, "sessions_tree"):
             return
 
-        selected = self.sessions_tree.selection()
-        for item_id in self.sessions_tree.get_children():
-            self.sessions_tree.delete(item_id)
+        tree = self.sessions_tree
+        selected = tree.selection()
+        expanded = {item for item in tree.get_children() if tree.item(item, "open")}
+        tree.delete(*tree.get_children())
 
         rows = self.db_connection.execute(
             """
@@ -1852,18 +1869,32 @@ class TimingPoriruaApp:
                     for result_id, day, clock, name, identity in self.db_connection.execute("""
                     SELECT r.result_id,b.race_date,b.slot_start,b.race_name,r.fareharbor_id FROM booking_results r
                     JOIN race_bookings b ON b.race_date=r.race_date AND b.slot_start=r.slot_start""")}
-        self.summary_sessions = {}
-        for session in sessions:
-            row_id = session.get("archive_id") or session.get("result_id") or session["start_time"].isoformat()
-            scheduled, booking_id = bookings.get(row_id, ("", ""))
-            self.summary_sessions[row_id] = session
-            self.sessions_tree.insert(
-                "",
+        self.summary_sessions = {
+            session.get("archive_id") or session.get("result_id") or session["start_time"].isoformat(): session
+            for session in sessions
+        }
+        self.session_history_totals = {}
+        children = defaultdict(list)
+        scope_by_row = {}
+        for row_id, session in self.summary_sessions.items():
+            scope, set_number = self.set_report_scope(session)
+            if scope:
+                children[scope].append((set_number, row_id))
+                scope_by_row[row_id] = scope
+        totals = {scope: f"walk-in:{scope}" for scope in children if f"walk-in:{scope}" in self.summary_sessions}
+        scope_by_row.update((row_id, scope) for scope, row_id in totals.items())
+
+        def insert(row_id, session, parent="", label=None, shared_session=None, shared_booking=("", "")):
+            booking = bookings.get(row_id, ("", ""))
+            scheduled, booking_id = ("", "") if booking == shared_booking and parent else booking
+            tree.insert(
+                parent,
                 tk.END,
                 iid=row_id,
+                text=(session.get("session_name") or "Session") if label is None else label,
+                open=row_id in expanded,
                 values=(
-                    session["session_id"],
-                    session.get("session_name", ""),
+                    "" if session["session_id"] == shared_session else session["session_id"],
                     scheduled,
                     self.format_summary_datetime(session["start_time"]),
                     self.format_summary_datetime(session["end_time"]),
@@ -1875,9 +1906,61 @@ class TimingPoriruaApp:
                     session["laps"],
                 ),
             )
-        if selected and selected[0] in self.summary_sessions:
-            self.sessions_tree.selection_set(selected[0])
-            self.sessions_tree.focus(selected[0])
+
+        displayed = set()
+        for row_id, session in self.summary_sessions.items():
+            scope = scope_by_row.get(row_id)
+            if scope is None:
+                insert(row_id, session)
+                continue
+            if scope in displayed:
+                continue
+            displayed.add(scope)
+            sets = sorted(children[scope])
+            parent_id = totals.get(scope)
+            if parent_id is None:
+                parent_id = f"history-series:{scope}"
+                total = self.session_history_total([self.summary_sessions[child] for _, child in sets])
+                self.session_history_totals[parent_id] = total
+            else:
+                total = self.summary_sessions[parent_id]
+            if parent_id not in bookings:
+                linked = {bookings[child] for _, child in sets if child in bookings}
+                if len(linked) == 1:
+                    bookings[parent_id] = linked.pop()
+            count = len(sets)
+            name = total.get("session_name") or "Lap race"
+            insert(parent_id, total, label=f"{name} · {count} {'set' if count == 1 else 'sets'}")
+            for number, child in sets:
+                report = self.summary_sessions[child]
+                label = "Final" if report.get("session_name", "").endswith(" / Final") else f"Set {number}"
+                insert(child, report, parent_id, label, shared_session=total["session_id"],
+                       shared_booking=bookings.get(parent_id, ("", "")))
+        if selected and tree.exists(selected[0]):
+            tree.selection_set(selected[0])
+            tree.focus(selected[0])
+
+    def session_history_total(self, reports):
+        laps = defaultdict(list)
+        drivers = dict.fromkeys(driver for report in reports for driver in report.get("drivers", ()))
+        assignments = {}
+        for report in reports:
+            for tx, times in report["lap_times"].items():
+                laps[tx].extend(times)
+            assignments.update(report.get("driver_assignments", {}))
+        first = reports[0]
+        name = first.get("session_name", "")
+        name = re.sub(r" (?:- |/ )(?:Set \d+|Final)$", "", name)
+        return {
+            "session_id": first["session_id"], "session_name": name or "Lap race",
+            "start_time": min(report["start_time"] for report in reports),
+            "end_time": max(report["end_time"] for report in reports),
+            "lap_times": dict(laps), "laps": sum(map(len, laps.values())),
+            "passes": sum(report["passes"] for report in reports),
+            "kart_count": len(laps),
+            "karts": ", ".join(self.result_kart_label(tx, False) or "Unassigned" for tx in laps),
+            "drivers": tuple(drivers), "driver_assignments": assignments,
+        }
 
     def load_pixel_archive(self):
         archive_path = self.database_path.with_name(DEMO_DATABASE_PATH.name)
@@ -2783,6 +2866,23 @@ class TimingPoriruaApp:
                     self.set_group_total_seconds(group, seconds)
                 self.set_live_group_lap_plan(group, plan)
         self.timer_tick()
+
+    def finish_group_set(self, group_id, phase, expected_set):
+        now = datetime.now()
+        race = self.race_control.snapshot()
+        if phase != race["phase_key"]:
+            raise ValueError("The race changed. Reopen the group menu.")
+        if group_id.startswith("race:"):
+            if not race["set_number"] or race["set_number"] != expected_set:
+                raise ValueError("Select the current lap set.")
+            self.race_control.snapshot("finish", expected_phase=phase, expected_statuses=("Running", "Paused"))
+        else:
+            group = self.walk_in_groups.get(group_id)
+            if (not group or not group.get("lap_target") or group["finished"] or not group["start_time"]
+                    or expected_set != group["lap_set"] + 1 or self.group_end_time(group, now)):
+                raise ValueError("Select a current lap set that is still on track.")
+            group.update(set_closed_at=now, lap_finish_received_at=now)
+        self.save_app_state()
 
     def assign_mobile_driver(self, action):
         name = action.get("name")
@@ -3723,6 +3823,8 @@ class TimingPoriruaApp:
         if group["start_time"] is None:
             return None
         if group.get("lap_target"):
+            if group.get("set_closed_at"):
+                return group["set_closed_at"]
             return min((state.get("lap_finished_at") or state["timer_last_pass"]
                         for key in group["karts"].values()
                         if (state := self.kart_state.get(key)) and len(state["timer_laps"]) >= group["lap_target"]),
@@ -3843,9 +3945,14 @@ class TimingPoriruaApp:
             group["start_time"] = stamp
         kart = self.kart_state.get(group["karts"][tx], {})
         target = group.get("lap_target", 0)
+        end = self.group_end_time(group, stamp)
         if (stamp < group.get("set_armed_at", group["start_time"]) or (target and len(kart.get("timer_laps", ())) >= target)
-                or self.group_end_time(group, stamp)):
+                or (end and stamp > end)):
             return
+        if target and end:
+            result_id = f"walk-in:{group['id']}:set-{group['lap_set'] + 1}"
+            if result_id in self.pending_session_results or result_id in self.completed_sessions:
+                return
         if group.get("first_crossing") is None:
             group["first_crossing"] = self.group_first_crossing(group) or stamp
         if group.get("join_from_crossing") and "join_until" not in group:
@@ -3858,6 +3965,21 @@ class TimingPoriruaApp:
             kart = self.kart_state[group["karts"][tx]]
             if len(kart["timer_laps"]) >= target:
                 kart.setdefault("lap_finished_at", stamp)
+                if end is None or stamp < end:
+                    group["set_closed_at"] = stamp
+                if end and stamp < end:
+                    for key in group["karts"].values():
+                        state = self.kart_state.get(key, {})
+                        last = state.get("timer_last_scored")
+                        if last and last > stamp:
+                            laps = state["timer_laps"]
+                            last = trim_laps_after(laps, last, stamp)
+                            state["timer_last_pass"] = last
+                            state.pop("lap_finished_at", None)
+                            if laps:
+                                state["timer_last_scored"] = last
+                            else:
+                                state.pop("timer_last_scored", None)
 
     @staticmethod
     def set_report_scope(report):
@@ -3907,7 +4029,7 @@ class TimingPoriruaApp:
         if not selected:
             messagebox.showinfo("Print Lap Times", "Select a session in Session Summary.", parent=self.root)
             return
-        session = self.summary_sessions[selected[0]]
+        session = self.summary_sessions.get(selected[0]) or self.session_history_totals[selected[0]]
         kart_names = self.kart_names
         if "archive_id" in session:
             kart_names = {**kart_names, **self.archived_kart_names}
@@ -3929,6 +4051,7 @@ class TimingPoriruaApp:
                     try:
                         with closing(sqlite3.connect(self.database_path)) as db, db:
                             db.execute("INSERT OR IGNORE INTO automatic_print_receipts VALUES (?)", (job_id,))
+                            db.execute("DELETE FROM automatic_print_jobs WHERE job_id=?", (job_id,))
                     except sqlite3.Error as error:
                         self.print_errors.put(f"Windows accepted the print, but its receipt could not be saved: {error}")
                     with self.auto_print_lock:
@@ -4043,7 +4166,9 @@ class TimingPoriruaApp:
         self.live_session_ref = state.get("live_session_ref", "")
         if state["last_session_hit"] is not None:
             self.last_session_hit_monotonic = state["last_session_hit"] - (time.time() - time.perf_counter())
-        pending = state["pending_auto_reports"]
+        pending = dict(state["pending_auto_reports"])
+        pending.update((job_id, json.loads(report, object_hook=self.decode_state_value))
+                       for job_id, report in self.db_connection.execute("SELECT job_id,report FROM automatic_print_jobs"))
         completed = {row[0] for row in self.db_connection.execute("SELECT job_id FROM automatic_print_receipts")}
         self.pending_auto_reports = {job_id: report for job_id, report in pending.items() if job_id not in completed}
         return state
@@ -4063,7 +4188,7 @@ class TimingPoriruaApp:
                  else "Fallback delays while lap history builds")
         self.passing_delay_summary.set(f"{basis} · Kart re-arm {kart} s · Between sets {between_sets} s · Test crossing {test} s")
 
-    def store_calendar_results(self, reports):
+    def store_calendar_results(self, reports, *, automatic_print=False):
         inserted = {}
         with self.db_connection:
             for report in reports:
@@ -4074,6 +4199,11 @@ class TimingPoriruaApp:
                     (result_id, json.dumps(report, default=self.encode_state_value)),
                 ).rowcount:
                     inserted[result_id] = report
+                    if automatic_print and report.get("auto_print", True):
+                        self.db_connection.execute(
+                            "INSERT OR IGNORE INTO automatic_print_jobs VALUES (?,?)",
+                            (f"result:{result_id}", json.dumps(report, default=self.encode_state_value)),
+                        )
                     if report.get("booking_key"):
                         day, clock = report["booking_key"].split(" ", 1)
                         ids = {row[0] for row in self.db_connection.execute(
@@ -4173,6 +4303,7 @@ class TimingPoriruaApp:
                     report["start_time"] = kart.get("entry_first_crossing", self.first_kart_crossing(kart))
             self.add_result_totals(report, len(report["lap_times"]))
         now = datetime.now()
+        settle_before = now - timedelta(seconds=DECODER_SETTLE_SECONDS)
         for group in self.walk_in_groups.values():
             if group["finished"] or group["start_time"] is None:
                 continue
@@ -4180,11 +4311,14 @@ class TimingPoriruaApp:
             if end is None or end > now:
                 continue
             manual_end = group.get("manual_end")
+            if manual_end is None and end > settle_before:
+                continue
             if manual_end is None and group.get("lap_target"):
                 self.queue_lap_set_result(group, end)
             if manual_end is None and self.group_has_next_set(group):
                 continue
             group["finished"] = True
+            group["finished_at"] = end
             kart_states = {tx: self.kart_state[key] for tx, key in group["karts"].items() if key in self.kart_state}
             if not kart_states or (len(kart_states) == 1 and next(iter(kart_states.values())).get("manual_finish")):
                 continue
@@ -4215,7 +4349,8 @@ class TimingPoriruaApp:
             reports.append(report)
         due = {}
         for state in self.kart_state.values():
-            if state.get("auto_timer") and not state.get("timer_finished") and countdown_remaining(state, now) <= timedelta(0):
+            if (state.get("auto_timer") and not state.get("timer_finished")
+                    and countdown_remaining(state, settle_before) <= timedelta(0)):
                 state["timer_finished"] = True
                 due.setdefault(state.get("display_id") or state["session_id"], []).append(state)
         for session_id, states in due.items():
@@ -4818,7 +4953,7 @@ class TimingPoriruaApp:
         saved = {}
         if self.pending_session_results:
             try:
-                saved = self.store_calendar_results(self.pending_session_results.values())
+                saved = self.store_calendar_results(self.pending_session_results.values(), automatic_print=True)
             except sqlite3.Error as error:
                 if str(error) != self.result_save_error:
                     self.result_save_error = str(error)
@@ -4833,7 +4968,7 @@ class TimingPoriruaApp:
         for report in saved.values():
             if not report.get("auto_print", True):
                 continue
-            job_id = uuid4().hex
+            job_id = f"result:{report['result_id']}"
             with self.auto_print_lock:
                 self.pending_auto_reports[job_id] = report
             self.submit_lap_report(report, self.kart_names, job_id=job_id)
@@ -5076,6 +5211,9 @@ class TimingPoriruaApp:
                 raise ValueError("The group's allotted time has elapsed. Choose a longer Set Time in Race Settings.")
             group["lap_target"] = 0
             group.pop("set_armed_at", None)
+            group.pop("set_closed_at", None)
+            group.pop("lap_finish_received_at", None)
+            group.pop("between_set_last_crossing", None)
             return
         if index >= len(plan) or tuple(plan[:index]) != tuple(current[:index]):
             raise ValueError("Keep completed sets in the plan.")
@@ -5113,6 +5251,7 @@ class TimingPoriruaApp:
             raise ValueError("Wait for the first kart to reach the lap target before advancing the set.")
         self.queue_lap_set_result(group, end)
         group["lap_set"] += 1
+        group.pop("set_closed_at", None)
         group.pop("between_set_last_crossing", None)
         group.pop("lap_finish_received_at", None)
         group.update(lap_target=group["lap_plan"][group["lap_set"]], set_armed_at=now)
@@ -5194,6 +5333,7 @@ class TimingPoriruaApp:
         else:
             reference = group["session_id"]
             if outgoing is not None and group.get("lap_target") and (ended := self.group_end_time(group, now)):
+                group.setdefault("set_closed_at", ended)
                 self.queue_lap_set_result(group, ended)
 
         if options[incoming]["on_track"]:
@@ -5308,11 +5448,28 @@ class TimingPoriruaApp:
                         and displayed_clock.get("start_time") and not displayed_clock.get("manual_end"))
         self.live_group_menu.entryconfigure(5, state="normal" if recomputable else "disabled",
                                             command=lambda: self.recompute_live_set_from_menu(displayed_clock))
+        race = self.race_control.snapshot()
+        lap_set = (clock["lap_set"] + 1 if clock and clock.get("lap_target") and clock.get("start_time")
+                   and not self.group_end_time(clock, datetime.now()) else
+                   race["set_number"] if group[0] == "race" and race["status"] in ("Running", "Paused") else 0)
+        name = clock["name"] if clock else race["name"]
+        self.live_group_menu.entryconfigure(6, state="normal" if group_id and lap_set else "disabled",
+                                            command=lambda: self.confirm_finish_set(group_id, name, race["phase_key"], lap_set))
         try:
             self.live_group_menu.tk_popup(event.x_root, event.y_root)
         finally:
             self.live_group_menu.grab_release()
         return "break"
+
+    def confirm_finish_set(self, group_id, name, phase, lap_set):
+        if not messagebox.askyesno("Finish Current Set", f"Finish the current set for {name} with the laps already scored?",
+                                   parent=self.root, default="no"):
+            return
+        try:
+            self.finish_group_set(group_id, phase, lap_set)
+            self.timer_tick()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Finish Current Set", str(error), parent=self.root)
 
     def recompute_live_set_from_menu(self, group):
         if not messagebox.askyesno("Recompute Current Set", "Rebuild this set from its recorded coil crossings?",
@@ -5331,7 +5488,7 @@ class TimingPoriruaApp:
         now = datetime.now()
         splits = {}
         previous_end = self.group_end_time(group, now)
-        cutoff = (previous_end or now) if group["finished"] else now
+        cutoff = previous_end or now
         for tx, key in group["karts"].items():
             kart = self.kart_state.get(key)
             if not kart or kart.get("manual_finish"):
@@ -5343,7 +5500,7 @@ class TimingPoriruaApp:
                 """SELECT pass_time,hits,source_timestamp_text FROM hits
                    WHERE tx=? AND session_key=? AND pass_time>=? AND pass_time<=? ORDER BY pass_time,id""",
                 (tx, f"{group['session_id']}:{tx}", start.isoformat(timespec="milliseconds"),
-                 cutoff.isoformat(timespec="milliseconds") if group["finished"] else now.isoformat(timespec="milliseconds")),
+                 cutoff.isoformat(timespec="milliseconds")),
             )
             entries = {}
             for stamp, hits, source in rows:

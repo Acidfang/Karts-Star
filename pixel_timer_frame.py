@@ -1,6 +1,10 @@
 import re
 
 
+LAP_L = 17
+LAP_P = 18
+
+
 def parse_clock(text, *, allow_zero=False):
     match = re.fullmatch(r"(?:(\d{1,2}):([0-5]\d):|([0-9]{1,3}):)([0-5]\d)", text.strip(), re.ASCII)
     if not match:
@@ -87,15 +91,29 @@ def display_countdown_snapshot(state):
     }
 
 
+def serial_lap_count(state):
+    mode, _ = race_display_value(state)
+    if mode == "laps":
+        return state.get("set_laps_max", state["laps"])
+    return None
+
+
+def serial_display_text(state):
+    if state.get("blank"):
+        return "blank"
+    if (laps := serial_lap_count(state)) is not None:
+        return f"LP:{laps:02}" if laps < 100 else f"L{laps}"
+    return race_display_text(state) or "blank"
+
+
 def race_display_frame(state):
     if state.get("blank"):
         return pixel_display_digits((20, 20, 20, 20))
+    if (laps := serial_lap_count(state)) is not None:
+        if laps < 100:
+            return pixel_display_digits((LAP_L, LAP_P, *divmod(laps, 10)))
+        return pixel_display_digits((LAP_L, laps // 100, *divmod(laps % 100, 10)))
     if code := state.get("group_code"):
         return pixel_display_digits((*divmod(code, 10), 20, 20))
     mode, count = race_display_value(state)
-    maximum = state.get("set_laps_max") if mode == "laps" else None
-    if maximum is not None and maximum < 100 and count < 100:
-        return pixel_display_digits((*divmod(maximum, 10), *divmod(count, 10)))
-    if maximum is not None and state.get("show_max_laps", True):
-        count = maximum
     return pixel_timer_frame(**{mode: count})
